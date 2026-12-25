@@ -41,6 +41,14 @@ impl Kind {
             _ => None,
         }
     }
+    pub fn pid(self) -> u16 {
+        match self {
+            Self::Left => 0x2067,
+            Self::Right => 0x2066,
+            Self::Pro => 0x2069,
+            Self::GameCube => 0x2073,
+        }
+    }
     pub fn name(self) -> &'static str {
         match self {
             Self::Left => "left",
@@ -65,6 +73,22 @@ impl Kind {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Transport {
+    #[default]
+    Ble,
+    Usb,
+}
+
+impl Transport {
+    pub fn byte(self) -> u8 {
+        match self {
+            Self::Usb => 0,
+            Self::Ble => 1,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Fail {
     /// The connection is gone or silent.
@@ -84,22 +108,35 @@ pub fn lost(e: impl std::fmt::Display) -> Fail {
 pub struct Wire {
     pub out: UnboundedSender<Vec<u8>>,
     pub notes: UnboundedReceiver<Vec<u8>>,
+    pub transport: Transport,
 }
 
 pub fn le16(b: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([b[at], b[at + 1]])
 }
 
-pub fn read_cmd(addr: usize) -> Vec<u8> {
+pub fn read_cmd(addr: usize, transport: Transport) -> Vec<u8> {
     assert!(addr + STEP <= SIZE);
-    let mut c = vec![2, 0x91, 1, 4, 0, 8, 0, 0, STEP as u8, 0x7E, 0, 0];
+    let mut c = vec![2, 0x91, transport.byte(), 4, 0, 8, 0, 0, STEP as u8, 0x7E, 0, 0];
     c.extend((addr as u32).to_le_bytes());
     c
 }
 
-pub fn write_cmd(type_and_colors: &[u8]) -> Vec<u8> {
-    let mut c =
-        vec![2, 0x91, 1, 0xFD, 0, 8 + type_and_colors.len() as u8, 0, 0, type_and_colors.len() as u8, 0x7E, 0, 0];
+pub fn write_cmd(type_and_colors: &[u8], transport: Transport) -> Vec<u8> {
+    let mut c = vec![
+        2,
+        0x91,
+        transport.byte(),
+        0xFD,
+        0,
+        8 + type_and_colors.len() as u8,
+        0,
+        0,
+        type_and_colors.len() as u8,
+        0x7E,
+        0,
+        0,
+    ];
     c.extend((TYPE_AT as u32).to_le_bytes());
     c.extend(type_and_colors);
     c
@@ -178,6 +215,9 @@ impl Link {
 
     /// Without this a controller stays in sync mode and drops the link.
     async fn light(&mut self) -> Res<()> {
+        if self.wire.transport == Transport::Usb {
+            return Ok(());
+        }
         self.send(LIGHT.to_vec())?;
         self.wait(Duration::from_millis(1500), |p| p.starts_with(&[9]).then_some(())).await?;
         self.lit = Some(Instant::now());
@@ -185,6 +225,9 @@ impl Link {
     }
 
     async fn stay_lit(&mut self) -> Res<()> {
+        if self.wire.transport == Transport::Usb {
+            return Ok(());
+        }
         if self.lit.is_none_or(|t| t.elapsed() > LIGHT_EVERY) { self.light().await } else { Ok(()) }
     }
 
@@ -204,7 +247,7 @@ impl Link {
     pub async fn read(&mut self, addr: usize) -> Res<[u8; STEP]> {
         self.stay_lit().await?;
         for _ in 0..5 {
-            self.send(read_cmd(addr))?;
+            self.send(read_cmd(addr, self.wire.transport))?;
             if let Some(d) = self.wait(Duration::from_millis(1500), |p| parse_read(p, addr)).await? {
                 return Ok(d);
             }
@@ -229,7 +272,7 @@ impl Link {
         want[o + 1..o + 1 + n * 3].copy_from_slice(colors.as_flattened());
         assert!(same_except_colors(&want, now, n));
         self.light().await?;
-        self.send(write_cmd(&want[o..o + 1 + n * 3]))?;
+        self.send(write_cmd(&want[o..o + 1 + n * 3], self.wire.transport))?;
         let ok = self
             .wait(Duration::from_secs(5), |p| (p.len() >= 4 && p[0] == 2 && p[3] == 0xFD).then(|| p[1] == 1))
             .await?;

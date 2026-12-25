@@ -24,10 +24,17 @@ fn new() -> Colors {
 
 impl Rig {
     async fn new(backed_up: bool, how: How, drop_after: usize) -> Self {
-        Self::with(Kind::Left, None, backed_up, how, drop_after).await
+        Self::with(Kind::Left, None, backed_up, how, drop_after, Transport::Ble).await
     }
 
-    async fn with(kind: Kind, form: Option<u8>, backed_up: bool, how: How, drop_after: usize) -> Self {
+    async fn with(
+        kind: Kind,
+        form: Option<u8>,
+        backed_up: bool,
+        how: How,
+        drop_after: usize,
+        transport: Transport,
+    ) -> Self {
         let mut img = image(kind);
         if let Some(f) = form {
             img[TYPE_AT] = f;
@@ -45,7 +52,7 @@ impl Rig {
         let radio = Arc::new(Radio::Demo(pads));
         let w = spawn(&tokio::runtime::Handle::current(), kind, radio, store.clone(), || {});
         let rig = Self { w, pad, store, dir };
-        rig.go(Cmd::Connect).await;
+        rig.go(Cmd::Connect(transport)).await;
         rig
     }
 
@@ -122,7 +129,7 @@ async fn needs_a_matching_undamaged_backup() {
 async fn unused_colors_are_left_alone() {
     use Kind::*;
     for (kind, form) in [(Left, 0), (Right, 1), (Left, 0xFF), (Pro, 0), (Pro, 0xFF), (GameCube, 0), (GameCube, 2)] {
-        let r = Rig::with(kind, Some(form), false, How::Works, usize::MAX).await;
+        let r = Rig::with(kind, Some(form), false, How::Works, usize::MAX, Transport::Ble).await;
         let v = r.go(Cmd::Backup).await;
         assert_eq!((v.colors, v.backups.len()), (Some(vec![]), 1));
         for c in [vec![], new()] {
@@ -136,7 +143,7 @@ async fn unused_colors_are_left_alone() {
 async fn every_color_format() {
     use Kind::*;
     for (kind, form, n) in [(Left, 2, 4), (Right, 4, 4), (Left, 5, 5), (Right, 9, 5), (Pro, 1, 4), (Pro, 2, 9)] {
-        let r = Rig::with(kind, Some(form), true, How::Works, usize::MAX).await;
+        let r = Rig::with(kind, Some(form), true, How::Works, usize::MAX, Transport::Ble).await;
         let before = r.counts().1;
         let colors: Colors = (0..n as u8).map(|i| [i + 1, i + 101, i + 201]).collect();
         assert!(r.go(Cmd::Write(colors[1..].to_vec())).await.message.is_some());
@@ -159,7 +166,7 @@ async fn dropped_backup_resumes() {
         let mut p = r.pad.lock().unwrap();
         (p.drop_after, p.reads) = (usize::MAX, 0);
     }
-    r.go(Cmd::Connect).await;
+    r.go(Cmd::Connect(Transport::Ble)).await;
     let v = r.go(Cmd::Backup).await;
     assert_eq!((v.message, v.backups.len()), (None, 1));
     assert!(r.pad.lock().unwrap().reads < 26000);
@@ -176,7 +183,7 @@ async fn changed_controller_restarts_the_backup() {
         p.img[COLORS_AT] = 0x77;
         p.img.clone()
     };
-    r.go(Cmd::Connect).await;
+    r.go(Cmd::Connect(Transport::Ble)).await;
     let v = r.go(Cmd::Backup).await;
     assert_eq!(load(&v.backups[0].path).unwrap(), want);
 }
@@ -191,6 +198,48 @@ async fn quitting_mid_backup_keeps_progress() {
     r.w.tx.send(Cmd::Quit).ok().unwrap();
     (&mut r.w.task).await.unwrap();
     assert!(r.store.folder("HBL00000001234").unwrap().join("unfinished.part").exists());
+}
+
+#[test]
+fn cmd_transport_byte() {
+    assert_eq!(read_cmd(AREA, Transport::Usb)[2], 0);
+    assert_eq!(read_cmd(AREA, Transport::Ble)[2], 1);
+    assert_eq!(write_cmd(&[2, 1, 2, 3], Transport::Usb)[2], 0);
+    assert_eq!(write_cmd(&[2, 1, 2, 3], Transport::Ble)[2], 1);
+}
+
+#[tokio::test]
+async fn usb_backup_then_ble_write() {
+    let r = Rig::with(Kind::Left, None, false, How::Works, usize::MAX, Transport::Usb).await;
+    let before = image(Kind::Left);
+    let v = r.go(Cmd::Backup).await;
+    assert_eq!((v.transport, v.message, v.backups.len()), (Transport::Usb, None, 1));
+    assert_eq!(load(&v.backups[0].path).unwrap(), before);
+    assert_eq!(r.counts(), (0, before.clone()));
+
+    r.go(Cmd::Disconnect).await;
+    let v = r.go(Cmd::Connect(Transport::Ble)).await;
+    assert_eq!((v.transport, v.backups.len()), (Transport::Ble, 1));
+    let v = r.go(Cmd::Write(new())).await;
+    assert_eq!((v.message, v.colors), (None, Some(new())));
+    let mut want = before;
+    want[0x1301F..0x13022].fill(0xE6);
+    assert_eq!(r.counts(), (2, want));
+}
+
+#[tokio::test]
+async fn usb_write_and_refusal() {
+    let r = Rig::with(Kind::Left, None, true, How::Works, usize::MAX, Transport::Usb).await;
+    let before = image(Kind::Left);
+    let v = r.go(Cmd::Write(new())).await;
+    assert_eq!((v.transport, v.message, v.colors), (Transport::Usb, None, Some(new())));
+    let mut want = before.clone();
+    want[0x1301F..0x13022].fill(0xE6);
+    assert_eq!(r.counts(), (2, want));
+
+    let r = Rig::with(Kind::Left, None, true, How::Refuses, usize::MAX, Transport::Usb).await;
+    assert!(r.go(Cmd::Write(new())).await.message.unwrap().contains("didn't confirm"));
+    assert_eq!(r.counts(), (1, before));
 }
 
 #[test]

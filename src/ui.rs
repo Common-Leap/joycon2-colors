@@ -175,12 +175,19 @@ impl Pane {
 
         let state = match v.phase {
             Phase::Off => "Not connected".into(),
-            Phase::Waiting => "Hold SYNC on the controller".into(),
-            Phase::Ready => "Connected".into(),
+            Phase::Waiting => match v.transport {
+                Transport::Usb => "Plug in via USB (or Charging Grip)".into(),
+                Transport::Ble => "Hold SYNC on the controller".into(),
+            },
+            Phase::Ready => match v.transport {
+                Transport::Usb => "Connected (USB)".into(),
+                Transport::Ble => "Connected (Bluetooth)".into(),
+            },
             Phase::Write => "Writing".into(),
             Phase::Backup => {
                 let left = v.left.map(|d| d.as_secs()).map_or(String::new(), |s| match s {
-                    0..60 => ", under 1 min left".into(),
+                    0 => ", <1s left".into(),
+                    1..60 => format!(", {s}s left"),
                     _ => format!(", {} min left", (s + 30) / 60),
                 });
                 format!("{}%{left}", (v.progress * 100.0) as u32)
@@ -209,8 +216,14 @@ impl Pane {
         let send = |c| drop(self.worker.tx.send(c));
         ui.horizontal(|ui| match v.phase {
             Phase::Off => {
-                if main_button(ui, true, "Connect").clicked() {
-                    send(Cmd::Connect);
+                if main_button(ui, true, "Connect USB")
+                    .on_hover_text("Fast backup via Charging Grip or USB cable")
+                    .clicked()
+                {
+                    send(Cmd::Connect(Transport::Usb));
+                }
+                if ui.button("Connect Bluetooth").on_hover_text("Connect wirelessly by holding SYNC").clicked() {
+                    send(Cmd::Connect(Transport::Ble));
                 }
             }
             Phase::Waiting => {
@@ -255,6 +268,9 @@ impl Pane {
                 }
             }
         });
+        if v.phase == Phase::Ready && v.transport == Transport::Usb && self.kind != Kind::GameCube && !fixed {
+            ui.small("USB backup is fast; if writing colors over USB is refused, disconnect and use Bluetooth.");
+        }
         if let Some(m) = &v.message {
             ui.colored_label(ui.visuals().error_fg_color, m);
         }

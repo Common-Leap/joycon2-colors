@@ -156,7 +156,7 @@ pub async fn start(s: Sock) -> Res<Wire> {
             }
         }
     });
-    Ok(Wire { out, notes })
+    Ok(Wire { out, notes, transport: Transport::Ble })
 }
 
 /// A shorter connection interval triples the speed but needs root, so this runs

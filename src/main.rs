@@ -9,6 +9,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 mod ui;
+mod usb;
 mod worker;
 
 fn main() -> eframe::Result {
