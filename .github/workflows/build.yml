@@ -1,0 +1,67 @@
+name: Build
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux, os: ubuntu-22.04 }
+          - { name: Windows, os: windows-latest }
+          - { name: macOS, os: macos-latest }
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install 1.97.1 --profile minimal && rustup default 1.97.1
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+      - run: cargo test --locked
+
+      - if: runner.os != 'macOS'
+        run: |
+          cargo build --release --locked
+          mkdir dist
+          cp target/release/joycon2-colors${{ runner.os == 'Windows' && '.exe' || '' }} dist/
+
+      - if: runner.os == 'macOS'
+        run: |
+          targets="aarch64-apple-darwin x86_64-apple-darwin"
+          rustup target add $targets
+          for t in $targets; do cargo build --release --locked --target $t; done
+          app="dist/Joy-Con 2 colors.app/Contents"
+          mkdir -p "$app/MacOS"
+          cp Info.plist "$app/"
+          lipo -create -output "$app/MacOS/joycon2-colors" target/*-apple-darwin/release/joycon2-colors
+          codesign --force --sign - "dist/Joy-Con 2 colors.app"
+          codesign --verify --strict --verbose=2 "dist/Joy-Con 2 colors.app"
+          lipo -info "$app/MacOS/joycon2-colors"
+          # The window has to open and stay open.
+          "$app/MacOS/joycon2-colors" & pid=$!
+          sleep 8
+          kill $pid
+          cd dist
+          ditto -c -k --keepParent "Joy-Con 2 colors.app" joycon2-colors-mac.zip
+          rm -r "Joy-Con 2 colors.app"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: joycon2-colors-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error

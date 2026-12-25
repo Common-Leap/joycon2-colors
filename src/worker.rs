@@ -1,0 +1,233 @@
+//! One task per side. It owns the connection; the window only sees `View`.
+use crate::{joycon::*, radio::Radio, store::*};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Phase {
+    #[default]
+    Off,
+    Waiting,
+    Ready,
+    Backup,
+    Write,
+}
+
+#[derive(Clone, Default, Debug)]
+pub struct View {
+    pub phase: Phase,
+    pub serial: String,
+    pub colors: Option<Colors>,
+    pub backups: Vec<Backup>,
+    pub progress: f32,
+    pub left: Option<Duration>,
+    pub message: Option<String>,
+    /// A write went wrong, so no more are allowed.
+    pub stuck: bool,
+}
+
+pub enum Cmd {
+    Connect,
+    /// Cancels a search or a backup.
+    Stop,
+    Disconnect,
+    Backup,
+    Write(Colors),
+    Quit,
+}
+
+pub struct Worker {
+    pub view: Arc<Mutex<View>>,
+    pub tx: UnboundedSender<Cmd>,
+    pub task: tokio::task::JoinHandle<()>,
+}
+
+struct Side_ {
+    side: Side,
+    view: Arc<Mutex<View>>,
+    radio: Arc<Radio>,
+    store: Arc<Store>,
+    changed: Box<dyn Fn() + Send + Sync>,
+}
+
+pub fn spawn(
+    rt: &tokio::runtime::Handle,
+    side: Side,
+    radio: Arc<Radio>,
+    store: Arc<Store>,
+    changed: impl Fn() + Send + Sync + 'static,
+) -> Worker {
+    let (tx, rx) = unbounded_channel();
+    let view = Arc::new(Mutex::new(View::default()));
+    let s = Side_ { side, view: view.clone(), radio, store, changed: Box::new(changed) };
+    Worker { view, tx, task: rt.spawn(s.run(rx)) }
+}
+
+impl Side_ {
+    fn set(&self, f: impl FnOnce(&mut View)) {
+        f(&mut self.view.lock().unwrap());
+        (self.changed)();
+    }
+
+    async fn run(self, mut rx: UnboundedReceiver<Cmd>) {
+        while let Some(c) = rx.recv().await {
+            match c {
+                Cmd::Quit => return,
+                Cmd::Connect => {}
+                _ => continue,
+            }
+            self.set(|v| *v = View { phase: Phase::Waiting, ..View::default() });
+            let end = tokio::select! {
+                r = self.connect() => r,
+                quit = async { loop { match rx.recv().await {
+                    Some(Cmd::Stop) => break false,
+                    None | Some(Cmd::Quit) => break true,
+                    _ => {}
+                }}} => { if quit { return } Ok(None) }
+            };
+            let end = match end {
+                Ok(Some((link, id))) => {
+                    let r = self.connected(link, id, &mut rx).await;
+                    if r == Ok(true) {
+                        return;
+                    }
+                    r.map(|_| ())
+                }
+                Ok(None) => Ok(()),
+                Err(e) => Err(e),
+            };
+            self.set(|v| {
+                let phase = std::mem::take(&mut v.phase);
+                v.message = end.err().map(|e| match (e, phase) {
+                    (Fail::Problem(t), _) => t.into(),
+                    (_, Phase::Backup) => "The Joy-Con disconnected. Connect it again to resume the backup.".into(),
+                    (_, Phase::Write) => {
+                        "The Joy-Con disconnected during the change. Connect it again to check its colors.".into()
+                    }
+                    _ => "The Joy-Con disconnected.".into(),
+                });
+            });
+        }
+    }
+
+    async fn connect(&self) -> Res<Option<(Link, Id)>> {
+        let start = Instant::now();
+        let mut errors = 0;
+        while start.elapsed() < Duration::from_secs(180) {
+            let found = async {
+                let Some(wire) = self.radio.open(self.side).await? else { return Ok(None) };
+                let mut link = Link::new(wire);
+                let id = identify(&link.read(AREA).await?)?;
+                Ok(Some((link, id)))
+            };
+            match found.await {
+                Ok(None) => errors = 0,
+                Ok(Some((_, id))) if id.side != self.side => {
+                    return Err(Fail::Problem("This Joy-Con reports the wrong side."));
+                }
+                Ok(found) => return Ok(found),
+                Err(Fail::Lost(e)) => {
+                    eprintln!("connect: {e}");
+                    errors += 1;
+                    if errors == 4 {
+                        return Err(Fail::Problem(
+                            "Bluetooth isn't working. Check that it's turned on, then try again.",
+                        ));
+                    }
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(Fail::Problem("No Joy-Con found."))
+    }
+
+    /// Returns Ok(true) to quit and Ok(false) to disconnect.
+    async fn connected(&self, mut link: Link, id: Id, rx: &mut UnboundedReceiver<Cmd>) -> Res<bool> {
+        let list = || self.store.list(&id.serial).into_iter().map(|b| b.0).collect();
+        self.set(|v| {
+            *v = View {
+                phase: Phase::Ready,
+                serial: id.serial.clone(),
+                colors: Some(id.colors),
+                backups: list(),
+                ..View::default()
+            }
+        });
+        loop {
+            let c = tokio::select! { c = rx.recv() => c, e = link.idle() => return Err(e) };
+            let mut quit = false;
+            let r = match c {
+                None | Some(Cmd::Quit) => return Ok(true),
+                Some(Cmd::Disconnect) => return Ok(false),
+                Some(Cmd::Connect | Cmd::Stop) => continue,
+                Some(Cmd::Backup) => {
+                    self.set(|v| (v.phase, v.message, v.progress, v.left) = (Phase::Backup, None, 0.0, None));
+                    let mut shown: Option<Instant> = None;
+                    let mut tick = |p, left| {
+                        match rx.try_recv() {
+                            Ok(Cmd::Quit) => quit = true,
+                            Ok(Cmd::Stop) => return false,
+                            _ => {}
+                        }
+                        if shown.is_none_or(|t| t.elapsed() > Duration::from_millis(250)) {
+                            shown = Some(Instant::now());
+                            self.set(|v| (v.progress, v.left) = (p, left));
+                        }
+                        !quit
+                    };
+                    back_up(&mut link, &self.store, &id.serial, &mut tick).await.map(|_| ())
+                }
+                Some(Cmd::Write(colors)) => {
+                    if self.view.lock().unwrap().stuck {
+                        continue;
+                    }
+                    self.set(|v| (v.phase, v.message) = (Phase::Write, None));
+                    let r = self.write(&mut link, &id.serial, &colors).await;
+                    if r.is_ok() {
+                        self.set(|v| v.colors = Some(colors));
+                    }
+                    r
+                }
+            };
+            if quit {
+                return Ok(true);
+            }
+            let message = match r {
+                Ok(()) => None,
+                Err(e @ Fail::Lost(_)) => return Err(e),
+                Err(Fail::Problem(t)) => Some(t.to_string()),
+                Err(Fail::Damaged) => {
+                    self.set(|v| v.stuck = true);
+                    Some("The Joy-Con's memory doesn't read back as expected. Writing is off. Keep its backup.".into())
+                }
+            };
+            self.set(|v| (v.phase, v.message, v.backups) = (Phase::Ready, message, list()));
+        }
+    }
+
+    async fn write(&self, link: &mut Link, serial: &str, colors: &Colors) -> Res<()> {
+        let mut now = link.area().await?;
+        let current = identify(&now)?;
+        let saved = self.store.list(serial);
+        if saved.is_empty() {
+            return Err(Fail::Problem("Back up this Joy-Con first."));
+        }
+        if current.serial != serial || !saved.iter().any(|b| same_except_colors(&b.1[AREA..AREA_END], &now)) {
+            return Err(Fail::Problem("This Joy-Con's memory doesn't match its backup. Nothing was written."));
+        }
+        if !four_colors(&now) {
+            return Err(Fail::Problem("This Joy-Con stores its colors in a format the app can't change."));
+        }
+        // The first write to a controller repeats the colors it already has.
+        let tried = self.store.folder(serial)?.join("write-tested");
+        if !tried.exists() {
+            now = link.write_colors(&now, &current.colors).await?;
+            let _ = std::fs::write(tried, "");
+        }
+        link.write_colors(&now, colors).await.map(|_| ())
+    }
+}
