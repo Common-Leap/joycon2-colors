@@ -13,6 +13,7 @@ btleplug = "0.13.7"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 futures = { version = "0.3", default-features = false }
+nusb = { version = "0.2", features = ["tokio"] }
 sha2 = "0.10"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 uuid = "1"

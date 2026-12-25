@@ -19,6 +19,7 @@ pub enum Phase {
 #[derive(Clone, Default, Debug)]
 pub struct View {
     pub phase: Phase,
+    pub transport: Transport,
     pub serial: String,
     pub colors: Option<Colors>,
     pub backups: Vec<Backup>,
@@ -30,7 +31,7 @@ pub struct View {
 }
 
 pub enum Cmd {
-    Connect,
+    Connect(Transport),
     /// Cancels a search or a backup.
     Stop,
     Disconnect,
@@ -74,14 +75,14 @@ impl Task {
 
     async fn run(self, mut rx: UnboundedReceiver<Cmd>) {
         while let Some(c) = rx.recv().await {
-            match c {
+            let transport = match c {
                 Cmd::Quit => return,
-                Cmd::Connect => {}
+                Cmd::Connect(t) => t,
                 _ => continue,
-            }
-            self.set(|v| *v = View { phase: Phase::Waiting, ..View::default() });
+            };
+            self.set(|v| *v = View { phase: Phase::Waiting, transport, ..View::default() });
             let end = tokio::select! {
-                r = self.connect() => r,
+                r = self.connect(transport) => r,
                 quit = async { loop { match rx.recv().await {
                     Some(Cmd::Stop) => break false,
                     None | Some(Cmd::Quit) => break true,
@@ -90,7 +91,7 @@ impl Task {
             };
             let end = match end {
                 Ok(Some((link, id))) => {
-                    let r = self.connected(link, id, &mut rx).await;
+                    let r = self.connected(link, id, transport, &mut rx).await;
                     if r == Ok(true) {
                         return;
                     }
@@ -113,18 +114,23 @@ impl Task {
         }
     }
 
-    async fn connect(&self) -> Res<Option<(Link, Id)>> {
+    async fn connect(&self, transport: Transport) -> Res<Option<(Link, Id)>> {
         let start = Instant::now();
         let mut errors = 0;
         while start.elapsed() < Duration::from_secs(180) {
             let found = async {
-                let Some(wire) = self.radio.open(self.kind).await? else { return Ok(None) };
+                let Some(wire) = self.radio.open(self.kind, transport).await? else { return Ok(None) };
                 let mut link = Link::new(wire);
                 let id = identify(&link.read(AREA).await?)?;
                 Ok(Some((link, id)))
             };
             match found.await {
-                Ok(None) => errors = 0,
+                Ok(None) => {
+                    errors = 0;
+                    if transport == Transport::Usb {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                }
                 Ok(Some((_, id))) if id.kind != self.kind => {
                     return Err(Fail::Problem("This controller reports the wrong type."));
                 }
@@ -133,9 +139,12 @@ impl Task {
                     eprintln!("connect: {e}");
                     errors += 1;
                     if errors == 4 {
-                        return Err(Fail::Problem(
-                            "Bluetooth isn't working. Check that it's turned on, then try again.",
-                        ));
+                        return Err(Fail::Problem(match transport {
+                            Transport::Usb => {
+                                "USB isn't working. Replug the controller, close Steam or browser tools, and try again."
+                            }
+                            Transport::Ble => "Bluetooth isn't working. Check that it's turned on, then try again.",
+                        }));
                     }
                     tokio::time::sleep(Duration::from_secs(1)).await;
                 }
@@ -146,11 +155,18 @@ impl Task {
     }
 
     /// Returns Ok(true) to quit and Ok(false) to disconnect.
-    async fn connected(&self, mut link: Link, id: Id, rx: &mut UnboundedReceiver<Cmd>) -> Res<bool> {
+    async fn connected(
+        &self,
+        mut link: Link,
+        id: Id,
+        transport: Transport,
+        rx: &mut UnboundedReceiver<Cmd>,
+    ) -> Res<bool> {
         let list = || self.store.list(&id.serial).into_iter().map(|b| b.0).collect();
         self.set(|v| {
             *v = View {
                 phase: Phase::Ready,
+                transport,
                 serial: id.serial.clone(),
                 colors: Some(id.colors.clone()),
                 backups: list(),
@@ -163,7 +179,7 @@ impl Task {
             let r = match c {
                 None | Some(Cmd::Quit) => return Ok(true),
                 Some(Cmd::Disconnect) => return Ok(false),
-                Some(Cmd::Connect | Cmd::Stop) => continue,
+                Some(Cmd::Connect(_) | Cmd::Stop) => continue,
                 Some(Cmd::Backup) => {
                     self.set(|v| (v.phase, v.message, v.progress, v.left) = (Phase::Backup, None, 0.0, None));
                     let mut shown: Option<Instant> = None;
