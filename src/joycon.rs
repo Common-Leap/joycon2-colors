@@ -1,8 +1,8 @@
-//! Joy-Con 2 commands. Only three are ever sent:
+//! Switch 2 controller commands. Only three are ever sent:
 //!   09/07  player light, which tells the controller that it is connected
 //!   02/04  flash read
-//!   02/FD  factory write, always 13 bytes at 0x13018: a type byte and four RGB
-//!          colors. Switch 2 firmware 23.0.1 sends the same message.
+//!   02/FD  factory write, always at 0x13018: a type byte and the RGB colors. Switch 2
+//!          firmware 23.0.1 builds the same message for any number of colors.
 use std::time::Duration;
 use tokio::{
     sync::mpsc::{UnboundedReceiver, UnboundedSender},
@@ -18,25 +18,50 @@ pub const COLORS_AT: usize = 0x1_3019;
 pub const LIGHT: [u8; 16] = [9, 0x91, 1, 7, 0, 8, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
 const LIGHT_EVERY: Duration = Duration::from_secs(10);
 
-/// Body, buttons, accent (rail and stick ring), stick top.
-pub type Colors = [[u8; 3]; 4];
+/// As many as the controller stores. Empty if the console doesn't use them.
+pub type Colors = Vec<[u8; 3]>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Side {
+pub enum Kind {
     Left,
     Right,
+    Pro,
+    GameCube,
 }
 
-impl Side {
+impl Kind {
+    pub const ALL: [Self; 4] = [Self::Left, Self::Right, Self::Pro, Self::GameCube];
+
     pub fn from_pid(pid: u16) -> Option<Self> {
         match pid {
             0x2067 => Some(Self::Left),
             0x2066 => Some(Self::Right),
+            0x2069 => Some(Self::Pro),
+            0x2073 => Some(Self::GameCube),
             _ => None,
         }
     }
     pub fn name(self) -> &'static str {
-        if self == Self::Left { "left" } else { "right" }
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Pro => "pro",
+            Self::GameCube => "gamecube",
+        }
+    }
+
+    /// How many stored colors the console uses, by the type byte before them. This is
+    /// what firmware 23.0.1 does. For types that count 0 here it shows stock colors.
+    /// It shows the GameCube controller as a fixed picture.
+    pub fn stored(self, form: u8) -> usize {
+        match (self, form) {
+            (Self::GameCube, _) | (_, 0 | 0xFF) => 0,
+            (Self::Pro, 1) => 4,
+            (Self::Pro, _) => 9,
+            (_, 1) => 0,
+            (_, 2..=4) => 4,
+            _ => 5,
+        }
     }
 }
 
@@ -72,8 +97,9 @@ pub fn read_cmd(addr: usize) -> Vec<u8> {
     c
 }
 
-pub fn write_cmd(type_and_colors: &[u8; 13]) -> Vec<u8> {
-    let mut c = vec![2, 0x91, 1, 0xFD, 0, 21, 0, 0, 13, 0x7E, 0, 0];
+pub fn write_cmd(type_and_colors: &[u8]) -> Vec<u8> {
+    let mut c =
+        vec![2, 0x91, 1, 0xFD, 0, 8 + type_and_colors.len() as u8, 0, 0, type_and_colors.len() as u8, 0x7E, 0, 0];
     c.extend((TYPE_AT as u32).to_le_bytes());
     c.extend(type_and_colors);
     c
@@ -90,42 +116,35 @@ fn parse_read(p: &[u8], addr: usize) -> Option<[u8; STEP]> {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Id {
-    pub side: Side,
+    pub kind: Kind,
     pub serial: String,
     pub colors: Colors,
 }
 
 /// Reads the factory block that starts at 0x13000.
 pub fn identify(head: &[u8]) -> Res<Id> {
-    let unknown = Fail::Problem("This isn't a Joy-Con 2 that the app recognizes.");
+    let unknown = Fail::Problem("This isn't a controller that the app recognizes.");
     let raw = &head[2..0x12];
     let end = raw.iter().rposition(|b| ![0, 0xFF].contains(b)).map_or(0, |i| i + 1);
     let serial = String::from_utf8_lossy(&raw[..end]).into_owned();
-    let side = Side::from_pid(le16(head, 0x14)).filter(|_| le16(head, 0x12) == 0x057E);
-    let (Some(side), true) = (side, good_serial(&serial)) else { return Err(unknown) };
-    let c = &head[COLORS_AT - AREA..][..12];
-    if c.iter().all(|b| *b == 0xFF) {
-        return Err(Fail::Problem("This Joy-Con has no stored colors."));
-    }
-    Ok(Id { side, serial, colors: std::array::from_fn(|i| c[i * 3..][..3].try_into().unwrap()) })
+    let kind = Kind::from_pid(le16(head, 0x14)).filter(|_| le16(head, 0x12) == 0x057E);
+    let (Some(kind), true) = (kind, good_serial(&serial)) else { return Err(unknown) };
+    let n = kind.stored(head[TYPE_AT - AREA]);
+    let colors = head[COLORS_AT - AREA..][..n * 3].chunks(3).map(|c| [c[0], c[1], c[2]]).collect();
+    Ok(Id { kind, serial, colors })
 }
 
 pub fn good_serial(s: &str) -> bool {
     (8..=16).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
 }
 
-/// Whether the console takes its colors from these four. Below 2 it shows the stock
-/// colors, and above 4 it expects five colors.
-pub fn four_colors(area: &[u8]) -> bool {
-    (2..=4).contains(&area[TYPE_AT - AREA])
+/// Compares two reads of the area that starts at 0x13000, apart from `n` colors.
+pub fn same_except_colors(a: &[u8], b: &[u8], n: usize) -> bool {
+    let (from, to) = (COLORS_AT - AREA, COLORS_AT - AREA + n * 3);
+    a.len() == b.len() && a[..from] == b[..from] && a[to..] == b[to..]
 }
 
-pub fn same_except_colors(a: &[u8], b: &[u8]) -> bool {
-    let o = COLORS_AT - AREA;
-    a.len() == b.len() && a[..o] == b[..o] && a[o + 12..] == b[o + 12..]
-}
-
-/// Sends one command at a time: a Joy-Con 2 drops overlapping ones.
+/// Sends one command at a time: a controller drops overlapping ones.
 pub struct Link {
     wire: Wire,
     lit: Option<Instant>,
@@ -157,7 +176,7 @@ impl Link {
         }
     }
 
-    /// Without this a Joy-Con 2 stays in sync mode and drops the link.
+    /// Without this a controller stays in sync mode and drops the link.
     async fn light(&mut self) -> Res<()> {
         self.send(LIGHT.to_vec())?;
         self.wait(Duration::from_millis(1500), |p| p.starts_with(&[9]).then_some(())).await?;
@@ -204,24 +223,26 @@ impl Link {
     /// Writes once, then reads the area back. `now` is the area as it is.
     pub async fn write_colors(&mut self, now: &[u8], colors: &Colors) -> Res<Vec<u8>> {
         let o = TYPE_AT - AREA;
+        let n = colors.len();
+        assert!((1..=9).contains(&n) && n == identify(now)?.colors.len());
         let mut want = now.to_vec();
-        want[o + 1..o + 13].copy_from_slice(colors.as_flattened());
-        assert!(same_except_colors(&want, now));
+        want[o + 1..o + 1 + n * 3].copy_from_slice(colors.as_flattened());
+        assert!(same_except_colors(&want, now, n));
         self.light().await?;
-        self.send(write_cmd(want[o..o + 13].try_into().unwrap()))?;
+        self.send(write_cmd(&want[o..o + 1 + n * 3]))?;
         let ok = self
             .wait(Duration::from_secs(5), |p| (p.len() >= 4 && p[0] == 2 && p[3] == 0xFD).then(|| p[1] == 1))
             .await?;
         let after = self.area().await?;
         if after != want {
             return Err(if after == now {
-                Fail::Problem("The Joy-Con refused the change. Nothing was written.")
+                Fail::Problem("The controller refused the change. Nothing was written.")
             } else {
                 Fail::Damaged
             });
         }
         if ok != Some(true) {
-            return Err(Fail::Problem("The Joy-Con didn't confirm the write."));
+            return Err(Fail::Problem("The controller didn't confirm the write."));
         }
         Ok(after)
     }

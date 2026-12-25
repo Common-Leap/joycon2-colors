@@ -2,7 +2,7 @@
 name = "joycon2-colors"
 version = "0.1.0"
 edition = "2024"
-description = "Change the colors of a Joy-Con 2 and back up its memory"
+description = "Change the colors of Switch 2 controllers and back up their memory"
 
 [features]
 # Adds --demo, which uses simulated Joy-Cons and a temporary backup folder.

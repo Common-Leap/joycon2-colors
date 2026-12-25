@@ -1,4 +1,4 @@
-//! Finding a Joy-Con 2 and opening a `Wire` to it.
+//! Finding a controller and opening a `Wire` to it.
 use crate::joycon::*;
 use btleplug::{
     api::{Central, CentralEvent, Manager as _, Peripheral as _, ScanFilter},
@@ -16,16 +16,16 @@ const CMD: Uuid = Uuid::from_u128(0x649d4ac9_8eb7_4e6c_af44_1ea54fe5f005);
 const RSP: Uuid = Uuid::from_u128(0xc765a961_d9d8_4d36_a20a_5315b111836a);
 
 pub enum Radio {
-    /// The lock keeps the two sides from scanning and connecting at once.
+    /// The lock keeps the tasks from scanning and connecting at once.
     Real(Mutex<Option<Adapter>>),
     #[cfg(any(test, feature = "demo"))]
     Demo(crate::demo::Pads),
 }
 
-/// Which Joy-Con 2 sent this, if it is in sync mode. Bytes 10 to 15 name a
+/// Which controller sent this, if it is in sync mode. Bytes 10 to 15 name a
 /// console when the controller is calling that console.
-fn advertised(m: &[u8]) -> Option<Side> {
-    (m.len() >= 16 && le16(m, 3) == 0x057E && m[10..16] == [0; 6]).then(|| Side::from_pid(le16(m, 5)))?
+fn advertised(m: &[u8]) -> Option<Kind> {
+    (m.len() >= 16 && le16(m, 3) == 0x057E && m[10..16] == [0; 6]).then(|| Kind::from_pid(le16(m, 5)))?
 }
 
 impl Radio {
@@ -33,12 +33,12 @@ impl Radio {
         Self::Real(Mutex::new(None))
     }
 
-    /// Looks for a few seconds, and connects if the Joy-Con is there.
-    pub async fn open(&self, side: Side) -> Res<Option<Wire>> {
+    /// Looks for a few seconds, and connects if the controller is there.
+    pub async fn open(&self, kind: Kind) -> Res<Option<Wire>> {
         let slot = match self {
             Self::Real(slot) => slot,
             #[cfg(any(test, feature = "demo"))]
-            Self::Demo(pads) => return pads.open(side).await,
+            Self::Demo(pads) => return pads.open(kind).await,
         };
         let mut slot = slot.lock().await;
         if slot.is_none() {
@@ -46,7 +46,7 @@ impl Radio {
             *slot = m.adapters().await.map_err(lost)?.into_iter().next();
         }
         let adapter = slot.as_ref().ok_or_else(|| lost("no adapter"))?;
-        let found = find(adapter, side).await;
+        let found = find(adapter, kind).await;
         // Connecting while scanning is unreliable.
         let _ = adapter.stop_scan().await;
         match found? {
@@ -56,7 +56,7 @@ impl Radio {
     }
 }
 
-async fn find(adapter: &Adapter, side: Side) -> Res<Option<Peripheral>> {
+async fn find(adapter: &Adapter, kind: Kind) -> Res<Option<Peripheral>> {
     let mut events = adapter.events().await.map_err(lost)?;
     adapter.start_scan(ScanFilter::default()).await.map_err(lost)?;
     let end = Instant::now() + Duration::from_secs(4);
@@ -71,7 +71,7 @@ async fn find(adapter: &Adapter, side: Side) -> Res<Option<Peripheral>> {
         let Ok(Some(info)) = p.properties().await else { continue };
         // BlueZ remembers old devices; only those in range have a signal strength.
         let here = !cfg!(target_os = "linux") || info.rssi.is_some();
-        if here && info.manufacturer_data.get(&0x0553).and_then(|m| advertised(m)) == Some(side) {
+        if here && info.manufacturer_data.get(&0x0553).and_then(|m| advertised(m)) == Some(kind) {
             return Ok(Some(p));
         }
     }
@@ -99,7 +99,7 @@ async fn connect(adapter: &Adapter, p: Peripheral) -> Res<Wire> {
         let all = p.characteristics();
         let get = |u| all.iter().find(|c| c.uuid == u).cloned();
         let (Some(cmd), Some(rsp)) = (get(CMD), get(RSP)) else {
-            return Err(Fail::Problem("This Joy-Con's Bluetooth layout isn't the one the app expects."));
+            return Err(Fail::Problem("This controller's Bluetooth layout isn't the one the app expects."));
         };
         let notes = p.notifications().await.map_err(lost)?;
         p.subscribe(&rsp).await.map_err(lost)?;
@@ -148,9 +148,13 @@ pub fn uuids() -> [(u16, Uuid); 2] {
 #[test]
 fn advertisements() {
     let mut m = [1, 0, 3, 0x7E, 5, 0x67, 0x20, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    assert_eq!(advertised(&m), Some(Side::Left));
+    assert_eq!(advertised(&m), Some(Kind::Left));
     m[5] = 0x66;
-    assert_eq!(advertised(&m), Some(Side::Right));
+    assert_eq!(advertised(&m), Some(Kind::Right));
+    (m[5], m[6]) = (0x69, 0x20);
+    assert_eq!(advertised(&m), Some(Kind::Pro));
+    m[5] = 0x73;
+    assert_eq!(advertised(&m), Some(Kind::GameCube));
     m[12] = 1;
     assert_eq!(advertised(&m), None);
     assert_eq!(advertised(&m[..9]), None);

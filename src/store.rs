@@ -118,7 +118,7 @@ impl Store {
         let id = identify(&data[AREA..])?;
         assert_eq!(data.len(), SIZE);
         let now = chrono::DateTime::<chrono::Local>::from(SystemTime::now());
-        let name = format!("{}-{}.bin", id.side.name(), now.format("%Y-%m-%d-%H%M%S"));
+        let name = format!("{}-{}.bin", id.kind.name(), now.format("%Y-%m-%d-%H%M%S"));
         let path = self.folder(&id.serial)?.join(name);
         if path.exists() {
             return Err(Fail::Problem("A backup with this date already exists."));
@@ -228,7 +228,7 @@ async fn copy(
     }
     if identify(&part.data[AREA..])?.serial != serial {
         part.clear();
-        return Err(Fail::Problem("The backup belongs to another Joy-Con."));
+        return Err(Fail::Problem("The backup belongs to another controller."));
     }
     Ok(true)
 }

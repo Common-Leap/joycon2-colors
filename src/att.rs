@@ -118,7 +118,7 @@ async fn open(address: [u8; 6]) -> std::io::Result<Sock> {
 }
 
 pub async fn start(s: Sock) -> Res<Wire> {
-    let unexpected = Fail::Problem("This Joy-Con's Bluetooth layout isn't the one the app expects.");
+    let unexpected = Fail::Problem("This controller's Bluetooth layout isn't the one the app expects.");
     let r = s.request(&[2, 0, 2]).await?;
     if r.len() < 3 || (le16(&r, 1) as usize) < 16 + STEP + 3 {
         return Err(lost("MTU too small"));

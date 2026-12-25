@@ -1,4 +1,4 @@
-//! One task per side. It owns the connection; the window only sees `View`.
+//! One task per controller. It owns the connection; the window only sees `View`.
 use crate::{joycon::*, radio::Radio, store::*};
 use std::{
     sync::{Arc, Mutex},
@@ -45,8 +45,8 @@ pub struct Worker {
     pub task: tokio::task::JoinHandle<()>,
 }
 
-struct Side_ {
-    side: Side,
+struct Task {
+    kind: Kind,
     view: Arc<Mutex<View>>,
     radio: Arc<Radio>,
     store: Arc<Store>,
@@ -55,18 +55,18 @@ struct Side_ {
 
 pub fn spawn(
     rt: &tokio::runtime::Handle,
-    side: Side,
+    kind: Kind,
     radio: Arc<Radio>,
     store: Arc<Store>,
     changed: impl Fn() + Send + Sync + 'static,
 ) -> Worker {
     let (tx, rx) = unbounded_channel();
     let view = Arc::new(Mutex::new(View::default()));
-    let s = Side_ { side, view: view.clone(), radio, store, changed: Box::new(changed) };
+    let s = Task { kind, view: view.clone(), radio, store, changed: Box::new(changed) };
     Worker { view, tx, task: rt.spawn(s.run(rx)) }
 }
 
-impl Side_ {
+impl Task {
     fn set(&self, f: impl FnOnce(&mut View)) {
         f(&mut self.view.lock().unwrap());
         (self.changed)();
@@ -103,11 +103,11 @@ impl Side_ {
                 let phase = std::mem::take(&mut v.phase);
                 v.message = end.err().map(|e| match (e, phase) {
                     (Fail::Problem(t), _) => t.into(),
-                    (_, Phase::Backup) => "The Joy-Con disconnected. Connect it again to resume the backup.".into(),
+                    (_, Phase::Backup) => "The controller disconnected. Connect it again to resume the backup.".into(),
                     (_, Phase::Write) => {
-                        "The Joy-Con disconnected during the change. Connect it again to check its colors.".into()
+                        "The controller disconnected during the change. Connect it again to check its colors.".into()
                     }
-                    _ => "The Joy-Con disconnected.".into(),
+                    _ => "The controller disconnected.".into(),
                 });
             });
         }
@@ -118,15 +118,15 @@ impl Side_ {
         let mut errors = 0;
         while start.elapsed() < Duration::from_secs(180) {
             let found = async {
-                let Some(wire) = self.radio.open(self.side).await? else { return Ok(None) };
+                let Some(wire) = self.radio.open(self.kind).await? else { return Ok(None) };
                 let mut link = Link::new(wire);
                 let id = identify(&link.read(AREA).await?)?;
                 Ok(Some((link, id)))
             };
             match found.await {
                 Ok(None) => errors = 0,
-                Ok(Some((_, id))) if id.side != self.side => {
-                    return Err(Fail::Problem("This Joy-Con reports the wrong side."));
+                Ok(Some((_, id))) if id.kind != self.kind => {
+                    return Err(Fail::Problem("This controller reports the wrong type."));
                 }
                 Ok(found) => return Ok(found),
                 Err(Fail::Lost(e)) => {
@@ -142,7 +142,7 @@ impl Side_ {
                 Err(e) => return Err(e),
             }
         }
-        Err(Fail::Problem("No Joy-Con found."))
+        Err(Fail::Problem("No controller found."))
     }
 
     /// Returns Ok(true) to quit and Ok(false) to disconnect.
@@ -152,7 +152,7 @@ impl Side_ {
             *v = View {
                 phase: Phase::Ready,
                 serial: id.serial.clone(),
-                colors: Some(id.colors),
+                colors: Some(id.colors.clone()),
                 backups: list(),
                 ..View::default()
             }
@@ -188,7 +188,7 @@ impl Side_ {
                     self.set(|v| (v.phase, v.message) = (Phase::Write, None));
                     let r = self.write(&mut link, &id.serial, &colors).await;
                     if r.is_ok() {
-                        self.set(|v| v.colors = Some(colors));
+                        self.set(|v| v.colors = Some(colors.clone()));
                     }
                     r
                 }
@@ -202,7 +202,10 @@ impl Side_ {
                 Err(Fail::Problem(t)) => Some(t.to_string()),
                 Err(Fail::Damaged) => {
                     self.set(|v| v.stuck = true);
-                    Some("The Joy-Con's memory doesn't read back as expected. Writing is off. Keep its backup.".into())
+                    Some(
+                        "The controller's memory doesn't read back as expected. Writing is off. Keep its backup."
+                            .into(),
+                    )
                 }
             };
             self.set(|v| (v.phase, v.message, v.backups) = (Phase::Ready, message, list()));
@@ -212,15 +215,17 @@ impl Side_ {
     async fn write(&self, link: &mut Link, serial: &str, colors: &Colors) -> Res<()> {
         let mut now = link.area().await?;
         let current = identify(&now)?;
+        if current.colors.is_empty() || current.colors.len() != colors.len() {
+            return Err(Fail::Problem("The console doesn't use the colors stored on this controller."));
+        }
         let saved = self.store.list(serial);
         if saved.is_empty() {
-            return Err(Fail::Problem("Back up this Joy-Con first."));
+            return Err(Fail::Problem("Back up this controller first."));
         }
-        if current.serial != serial || !saved.iter().any(|b| same_except_colors(&b.1[AREA..AREA_END], &now)) {
-            return Err(Fail::Problem("This Joy-Con's memory doesn't match its backup. Nothing was written."));
-        }
-        if !four_colors(&now) {
-            return Err(Fail::Problem("This Joy-Con stores its colors in a format the app can't change."));
+        if current.serial != serial
+            || !saved.iter().any(|b| same_except_colors(&b.1[AREA..AREA_END], &now, colors.len()))
+        {
+            return Err(Fail::Problem("This controller's memory doesn't match its backup. Nothing was written."));
         }
         // The first write to a controller repeats the colors it already has.
         let tried = self.store.folder(serial)?.join("write-tested");

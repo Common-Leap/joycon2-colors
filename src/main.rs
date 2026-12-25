@@ -39,7 +39,7 @@ fn main() -> eframe::Result {
             .with_title("Joy-Con 2 colors")
             .with_app_id("joycon2-colors")
             .with_icon(ui::icon())
-            .with_inner_size([760.0, 720.0])
+            .with_inner_size([760.0, 750.0])
             .with_min_inner_size([680.0, 480.0]),
         ..Default::default()
     };
