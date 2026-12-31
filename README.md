@@ -14,13 +14,13 @@ Clicking Original and then Write colors puts back the factory mode and colors.
 
 All buttons share one color, because the controller only stores one for them.
 
-Four-color writes work on real Joy-Con 2 and Pro Controller 2. USB has only been tried with Joy-Con 2 on Windows, in a third-party charging grip. Switching modes and GameCube support are untested.
+Four-color writes work on real Joy-Con 2 and Pro Controller 2. USB works with Joy-Con 2 on Windows, in a third-party charging grip, and for GameCube controller backups on Linux. Switching modes and GameCube backups over Bluetooth are untested.
 
 ## Use
 
 1. [Download](../../releases/latest) the app for Windows, macOS or Linux. On a Mac, allow it under System Settings > Privacy & Security > Open Anyway.
 2. Plug the controller in and click Connect USB, or click Connect Bluetooth and hold SYNC on the controller. Joy-Con 2 need a charging grip for USB. Don't add the controller in the system's Bluetooth settings.
-3. Click Back up. This takes 17 minutes or more over Bluetooth and much less over USB. It resumes if the connection drops.
+3. Click Back up. This takes 17 minutes or more over Bluetooth and about 10 seconds over USB. It resumes if the connection drops.
 4. Pick a mode and colors, then click Write colors.
 5. Pair the controller with the console again.
 

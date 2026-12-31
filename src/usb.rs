@@ -22,7 +22,7 @@ fn map_usb_err(e: nusb::Error) -> Fail {
         }
         // Elsewhere a program that has the controller open can also show up as no permission.
         ErrorKind::Busy | ErrorKind::PermissionDenied => Fail::Problem(
-            "Another program is using the controller. Close Steam and any browser controller tools, then try again.",
+            "Another program is using the controller. Close Steam, emulators and browser controller tools, then try again.",
         ),
         _ => lost(e),
     }
