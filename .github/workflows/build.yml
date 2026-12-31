@@ -38,30 +38,30 @@ jobs:
         run: |
           cargo build --release --locked
           mkdir dist
-          cp target/release/ounce-controllers${{ runner.os == 'Windows' && '.exe' || '' }} dist/
+          cp target/release/ounce-controller-kit${{ runner.os == 'Windows' && '.exe' || '' }} dist/
 
       - if: runner.os == 'macOS'
         run: |
           targets="aarch64-apple-darwin x86_64-apple-darwin"
           rustup target add $targets
           for t in $targets; do cargo build --release --locked --target $t; done
-          app="dist/Ounce Controllers.app/Contents"
+          app="dist/Ounce Controller Kit.app/Contents"
           mkdir -p "$app/MacOS"
           cp Info.plist "$app/"
-          lipo -create -output "$app/MacOS/ounce-controllers" target/*-apple-darwin/release/ounce-controllers
-          codesign --force --sign - "dist/Ounce Controllers.app"
-          codesign --verify --strict --verbose=2 "dist/Ounce Controllers.app"
-          lipo -info "$app/MacOS/ounce-controllers"
+          lipo -create -output "$app/MacOS/ounce-controller-kit" target/*-apple-darwin/release/ounce-controller-kit
+          codesign --force --sign - "dist/Ounce Controller Kit.app"
+          codesign --verify --strict --verbose=2 "dist/Ounce Controller Kit.app"
+          lipo -info "$app/MacOS/ounce-controller-kit"
           # The window has to open and stay open.
-          "$app/MacOS/ounce-controllers" & pid=$!
+          "$app/MacOS/ounce-controller-kit" & pid=$!
           sleep 8
           kill $pid
           cd dist
-          ditto -c -k --keepParent "Ounce Controllers.app" ounce-controllers-mac.zip
-          rm -r "Ounce Controllers.app"
+          ditto -c -k --keepParent "Ounce Controller Kit.app" ounce-controller-kit-mac.zip
+          rm -r "Ounce Controller Kit.app"
 
       - uses: actions/upload-artifact@v7
         with:
-          name: ounce-controllers-${{ matrix.name }}
+          name: ounce-controller-kit-${{ matrix.name }}
           path: dist/*
           if-no-files-found: error

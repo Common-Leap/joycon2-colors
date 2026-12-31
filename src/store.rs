@@ -33,10 +33,10 @@ pub fn default_root() -> PathBuf {
     data_folder(&base)
 }
 
-/// Backups stay in the folder with the app's old name if there is one.
+/// Backups stay in a folder with one of the app's old names if there is one.
 pub fn data_folder(base: &Path) -> PathBuf {
-    let old = base.join("joycon2-colors");
-    if old.is_dir() { old } else { base.join("ounce-controllers") }
+    let old = ["joycon2-colors", "ounce-controllers"].map(|n| base.join(n));
+    old.into_iter().find(|p| p.is_dir()).unwrap_or_else(|| base.join("ounce-controller-kit"))
 }
 
 fn private_dir(p: &Path) -> std::io::Result<()> {

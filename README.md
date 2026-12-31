@@ -1,4 +1,4 @@
-# Ounce Controllers
+# Ounce Controller Kit
 
 Changes the colors the Switch 2 shows for a Joy-Con 2 or Pro Controller 2, and backs up the controller's memory over USB or Bluetooth. It can also back up the GameCube controller, which the console always shows in the same colors.
 
@@ -32,7 +32,7 @@ Backups and dumps contain the controller's serial number and Bluetooth pairing k
 
 Linux needs a rule before it lets the app use a controller over USB. Add it, then plug the controller in again:
 
-    echo 'SUBSYSTEM=="usb", ATTR{idVendor}=="057e", TAG+="uaccess"' | sudo tee /etc/udev/rules.d/70-ounce-controllers.rules
+    echo 'SUBSYSTEM=="usb", ATTR{idVendor}=="057e", TAG+="uaccess"' | sudo tee /etc/udev/rules.d/70-ounce-controller-kit.rules
     sudo udevadm control --reload
 
 ## Build

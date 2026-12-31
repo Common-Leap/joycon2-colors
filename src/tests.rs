@@ -378,8 +378,11 @@ fn dump_files() {
 #[test]
 fn old_backup_folder_is_kept() {
     let base = std::env::temp_dir().join(format!("ounce-folder-{}", std::process::id()));
-    assert_eq!(data_folder(&base), base.join("ounce-controllers"));
-    std::fs::create_dir_all(base.join("joycon2-colors")).unwrap();
-    assert_eq!(data_folder(&base), base.join("joycon2-colors"));
+    assert_eq!(data_folder(&base), base.join("ounce-controller-kit"));
+    // The oldest name wins, since that's where the first backups are.
+    for old in ["ounce-controllers", "joycon2-colors"] {
+        std::fs::create_dir_all(base.join(old)).unwrap();
+        assert_eq!(data_folder(&base), base.join(old));
+    }
     std::fs::remove_dir_all(&base).unwrap();
 }

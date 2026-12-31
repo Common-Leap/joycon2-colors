@@ -1287,7 +1287,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "ounce-controllers"
+name = "ounce-controller-kit"
 version = "1.3.0"
 dependencies = [
  "btleplug",

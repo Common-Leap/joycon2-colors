@@ -40,15 +40,15 @@ fn main() -> eframe::Result {
     let file = std::env::args_os().skip(1).find(|a| a != "--demo").map(std::path::PathBuf::from);
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("Ounce Controllers")
-            .with_app_id("ounce-controllers")
+            .with_title("Ounce Controller Kit")
+            .with_app_id("ounce-controller-kit")
             .with_icon(ui::icon())
             .with_inner_size([760.0, 750.0])
             .with_min_inner_size([760.0, 480.0]),
         ..Default::default()
     };
     eframe::run_native(
-        "ounce-controllers",
+        "ounce-controller-kit",
         options,
         Box::new(|cc| Ok(Box::new(ui::App::new(cc, radio, store::Store::new(root), file)))),
     )
