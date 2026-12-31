@@ -1,4 +1,4 @@
-# Joy-Con 2 colors
+# Ounce Controllers
 
 Changes the colors the Switch 2 shows for a Joy-Con 2 or Pro Controller 2, and backs up the controller's memory over Bluetooth. It can also back up the GameCube controller, which the console always shows in the same colors.
 
@@ -12,7 +12,9 @@ The console reads a controller's colors in one of three modes, and the app can s
 
 Clicking Original and then Write colors puts back the factory mode and colors.
 
-Only four-color writes to Joy-Con 2 have been tried on real hardware. Switching modes, Pro Controller 2 writes and GameCube support are untested.
+All buttons share one color, because the controller only stores one for them.
+
+Four-color writes work on real Joy-Con 2 and Pro Controller 2. Switching modes and GameCube support are untested.
 
 ## Use
 

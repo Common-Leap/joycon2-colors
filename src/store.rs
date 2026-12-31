@@ -30,7 +30,13 @@ pub fn default_root() -> PathBuf {
     } else {
         var("XDG_DATA_HOME").unwrap_or_else(|| home.join(".local/share"))
     };
-    base.join("joycon2-colors")
+    data_folder(&base)
+}
+
+/// Backups stay in the folder with the app's old name if there is one.
+pub fn data_folder(base: &Path) -> PathBuf {
+    let old = base.join("joycon2-colors");
+    if old.is_dir() { old } else { base.join("ounce-controllers") }
 }
 
 fn private_dir(p: &Path) -> std::io::Result<()> {

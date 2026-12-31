@@ -38,30 +38,30 @@ jobs:
         run: |
           cargo build --release --locked
           mkdir dist
-          cp target/release/joycon2-colors${{ runner.os == 'Windows' && '.exe' || '' }} dist/
+          cp target/release/ounce-controllers${{ runner.os == 'Windows' && '.exe' || '' }} dist/
 
       - if: runner.os == 'macOS'
         run: |
           targets="aarch64-apple-darwin x86_64-apple-darwin"
           rustup target add $targets
           for t in $targets; do cargo build --release --locked --target $t; done
-          app="dist/Joy-Con 2 colors.app/Contents"
+          app="dist/Ounce Controllers.app/Contents"
           mkdir -p "$app/MacOS"
           cp Info.plist "$app/"
-          lipo -create -output "$app/MacOS/joycon2-colors" target/*-apple-darwin/release/joycon2-colors
-          codesign --force --sign - "dist/Joy-Con 2 colors.app"
-          codesign --verify --strict --verbose=2 "dist/Joy-Con 2 colors.app"
-          lipo -info "$app/MacOS/joycon2-colors"
+          lipo -create -output "$app/MacOS/ounce-controllers" target/*-apple-darwin/release/ounce-controllers
+          codesign --force --sign - "dist/Ounce Controllers.app"
+          codesign --verify --strict --verbose=2 "dist/Ounce Controllers.app"
+          lipo -info "$app/MacOS/ounce-controllers"
           # The window has to open and stay open.
-          "$app/MacOS/joycon2-colors" & pid=$!
+          "$app/MacOS/ounce-controllers" & pid=$!
           sleep 8
           kill $pid
           cd dist
-          ditto -c -k --keepParent "Joy-Con 2 colors.app" joycon2-colors-mac.zip
-          rm -r "Joy-Con 2 colors.app"
+          ditto -c -k --keepParent "Ounce Controllers.app" ounce-controllers-mac.zip
+          rm -r "Ounce Controllers.app"
 
       - uses: actions/upload-artifact@v7
         with:
-          name: joycon2-colors-${{ matrix.name }}
+          name: ounce-controllers-${{ matrix.name }}
           path: dist/*
           if-no-files-found: error

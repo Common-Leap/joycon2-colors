@@ -34,7 +34,7 @@ impl Rig {
         }
         static N: AtomicU32 = AtomicU32::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("joycon2-test-{}-{n}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ounce-test-{}-{n}", std::process::id()));
         let store = Arc::new(Store::new(dir.clone()));
         if backed_up {
             store.add(&img).unwrap();
@@ -271,7 +271,7 @@ fn hex_colors() {
 
 #[test]
 fn dump_files() {
-    let dir = std::env::temp_dir().join(format!("joycon2-dump-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("ounce-dump-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let store = Store::new(dir.join("store"));
     for kind in Kind::ALL {
@@ -314,4 +314,13 @@ fn dump_files() {
     }
     assert!(Dump::open(&dir.join("none.bin")).is_err());
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn old_backup_folder_is_kept() {
+    let base = std::env::temp_dir().join(format!("ounce-folder-{}", std::process::id()));
+    assert_eq!(data_folder(&base), base.join("ounce-controllers"));
+    std::fs::create_dir_all(base.join("joycon2-colors")).unwrap();
+    assert_eq!(data_folder(&base), base.join("joycon2-colors"));
+    std::fs::remove_dir_all(&base).unwrap();
 }

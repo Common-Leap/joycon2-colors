@@ -1,5 +1,5 @@
 [package]
-name = "joycon2-colors"
+name = "ounce-controllers"
 version = "1.2.0"
 edition = "2024"
 description = "Change the colors of Switch 2 controllers and back up their memory"
