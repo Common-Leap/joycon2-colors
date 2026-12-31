@@ -51,10 +51,11 @@ impl Pads {
         Self { pads: Kind::ALL.map(pad), delay }
     }
 
-    pub async fn open(&self, kind: Kind) -> Res<Option<Wire>> {
+    pub async fn open(&self, kind: Kind, transport: Transport) -> Res<Option<Wire>> {
         tokio::time::sleep(self.delay * 60).await;
         let (pad, delay) = (self.pads[kind as usize].clone(), self.delay);
         let ((out, mut cmds), (tell, notes)) = (unbounded_channel::<Vec<u8>>(), unbounded_channel());
+        let tb = transport.byte();
         tokio::spawn(async move {
             let mut lit = false;
             while let Some(c) = cmds.recv().await {
@@ -62,11 +63,14 @@ impl Pads {
                     tokio::time::sleep(delay).await;
                 }
                 let mut p = pad.lock().unwrap();
-                let mut r = vec![c[0], 1, 1, c[3], 16, 0x78, 0, 0];
+                let mut r = vec![c[0], 1, tb, c[3], 16, 0x78, 0, 0];
                 if c == LIGHT {
+                    assert_eq!(transport, Transport::Ble);
                     lit = true;
-                } else if c[..4] == [2, 0x91, 1, 4] {
-                    assert!(lit);
+                } else if c[..4] == [2, 0x91, tb, 4] {
+                    if transport == Transport::Ble {
+                        assert!(lit);
+                    }
                     p.reads += 1;
                     if p.reads > p.drop_after {
                         return;
@@ -77,7 +81,7 @@ impl Pads {
                     r.extend(&p.img[a..a + STEP]);
                 } else {
                     let n = c.len() as u8 - 16;
-                    assert_eq!(c[..16], [2, 0x91, 1, 0xFD, 0, n + 8, 0, 0, n, 0x7E, 0, 0, 0x18, 0x30, 1, 0]);
+                    assert_eq!(c[..16], [2, 0x91, tb, 0xFD, 0, n + 8, 0, 0, n, 0x7E, 0, 0, 0x18, 0x30, 1, 0]);
                     p.writes += 1;
                     if p.how == How::Refuses {
                         r[1] = 0x81;
@@ -93,6 +97,6 @@ impl Pads {
                 }
             }
         });
-        Ok(Some(Wire { out, notes }))
+        Ok(Some(Wire { out, notes, transport }))
     }
 }

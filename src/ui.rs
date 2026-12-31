@@ -171,12 +171,18 @@ impl Pane {
 
         let state = match v.phase {
             Phase::Off => "Not connected".into(),
-            Phase::Waiting => "Hold SYNC on the controller".into(),
-            Phase::Ready => "Connected".into(),
+            Phase::Waiting => match v.transport {
+                Transport::Usb => "Plug in the controller".into(),
+                Transport::Ble => "Hold SYNC on the controller".into(),
+            },
+            Phase::Ready => match v.transport {
+                Transport::Usb => "Connected (USB)".into(),
+                Transport::Ble => "Connected (Bluetooth)".into(),
+            },
             Phase::Write => "Writing".into(),
             Phase::Backup => {
                 let left = v.left.map(|d| d.as_secs()).map_or(String::new(), |s| match s {
-                    0..60 => ", under 1 min left".into(),
+                    0..60 => format!(", {} s left", s.max(1)),
                     _ => format!(", {} min left", (s + 30) / 60),
                 });
                 format!("{}%{left}", (v.progress * 100.0) as u32)
@@ -209,8 +215,14 @@ impl Pane {
         let send = |c| drop(self.worker.tx.send(c));
         ui.horizontal(|ui| match v.phase {
             Phase::Off => {
-                if main_button(ui, true, "Connect").clicked() {
-                    send(Cmd::Connect);
+                if main_button(ui, true, "Connect USB")
+                    .on_hover_text("With a USB cable or a charging grip. Backups are much faster")
+                    .clicked()
+                {
+                    send(Cmd::Connect(Transport::Usb));
+                }
+                if ui.button("Connect Bluetooth").on_hover_text("By holding SYNC on the controller").clicked() {
+                    send(Cmd::Connect(Transport::Ble));
                 }
             }
             Phase::Waiting => {

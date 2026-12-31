@@ -33,13 +33,16 @@ impl Radio {
         Self::Real(Mutex::new(None))
     }
 
-    /// Looks for a few seconds, and connects if the controller is there.
-    pub async fn open(&self, kind: Kind) -> Res<Option<Wire>> {
+    /// Looks for a controller on the chosen transport and opens a wire if found.
+    pub async fn open(&self, kind: Kind, transport: Transport) -> Res<Option<Wire>> {
         let slot = match self {
             Self::Real(slot) => slot,
             #[cfg(any(test, feature = "demo"))]
-            Self::Demo(pads) => return pads.open(kind).await,
+            Self::Demo(pads) => return pads.open(kind, transport).await,
         };
+        if transport == Transport::Usb {
+            return crate::usb::open(kind).await;
+        }
         let mut slot = slot.lock().await;
         if slot.is_none() {
             let m = Manager::new().await.map_err(lost)?;
@@ -136,7 +139,7 @@ async fn connect(adapter: &Adapter, p: Peripheral) -> Res<Wire> {
         }
         let _ = p.disconnect().await;
     });
-    Ok(Wire { out, notes: wire_notes })
+    Ok(Wire { out, notes: wire_notes, transport: Transport::Ble })
 }
 
 #[cfg(target_os = "linux")]
