@@ -15,22 +15,15 @@ fn map_usb_err(e: nusb::Error) -> Fail {
     match e.kind() {
         #[cfg(target_os = "windows")]
         ErrorKind::Unsupported => Fail::Problem(
-            "Windows didn't bind WinUSB to Interface 1 of this controller. Use Zadig to install WinUSB on Interface 1 (not Interface 0).",
+            "Windows has no driver for the controller's USB interface 1. Install WinUSB on it with Zadig, and leave interface 0 alone.",
         ),
-        ErrorKind::PermissionDenied | ErrorKind::Busy => {
-            #[cfg(target_os = "windows")]
-            {
-                Fail::Problem(
-                    "USB interface is busy or blocked. Close Steam or browser controller tools and try again.",
-                )
-            }
-            #[cfg(not(target_os = "windows"))]
-            {
-                Fail::Problem(
-                    "USB permission denied or busy. Check udev permissions or close other apps using the controller.",
-                )
-            }
+        ErrorKind::PermissionDenied if cfg!(target_os = "linux") => {
+            Fail::Problem("Linux doesn't let the app use this controller over USB. The README has the rule to add.")
         }
+        // Elsewhere a program that has the controller open can also show up as no permission.
+        ErrorKind::Busy | ErrorKind::PermissionDenied => Fail::Problem(
+            "Another program is using the controller. Close Steam and any browser controller tools, then try again.",
+        ),
         _ => lost(e),
     }
 }

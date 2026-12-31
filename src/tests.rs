@@ -305,8 +305,18 @@ async fn usb_write_and_refusal() {
     assert_eq!(r.counts(), (2, want));
 
     let r = Rig::with(Kind::Left, None, true, How::Refuses, usize::MAX, Transport::Usb).await;
-    assert!(r.go(Cmd::Write(new())).await.message.unwrap().contains("didn't confirm"));
+    assert!(r.go(Cmd::Write(new())).await.message.unwrap().contains("over USB. Try Bluetooth"));
     assert_eq!(r.counts(), (1, before));
+}
+
+#[tokio::test]
+async fn usb_mode_switch() {
+    let r = Rig::with(Kind::Pro, None, true, How::Works, usize::MAX, Transport::Usb).await;
+    let before = image(Kind::Pro);
+    let v = r.go(Cmd::Write(many(9))).await;
+    assert_eq!((v.message, v.colors), (None, Some(many(9))));
+    r.go(Cmd::Write(v.backups[0].colors.clone())).await;
+    assert_eq!(r.counts(), (3, before));
 }
 
 #[test]

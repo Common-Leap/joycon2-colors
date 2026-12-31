@@ -142,9 +142,7 @@ impl Task {
                     errors += 1;
                     if errors == 4 {
                         return Err(Fail::Problem(match transport {
-                            Transport::Usb => {
-                                "USB isn't working. Replug the controller, close Steam or browser tools, and try again."
-                            }
+                            Transport::Usb => "USB isn't working. Plug the controller in again, then try again.",
                             Transport::Ble => "Bluetooth isn't working. Check that it's turned on, then try again.",
                         }));
                     }

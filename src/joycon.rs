@@ -160,6 +160,7 @@ pub fn new_look(kind: Kind, now: &[u8], first: &[u8], colors: &Colors) -> Res<Ve
     Ok(look)
 }
 
+/// How the controller is connected.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Transport {
     #[default]
@@ -168,6 +169,7 @@ pub enum Transport {
 }
 
 impl Transport {
+    /// The third byte of every command.
     pub fn byte(self) -> u8 {
         match self {
             Self::Usb => 0,
@@ -370,13 +372,19 @@ impl Link {
         let after = self.area().await?;
         if after != want {
             return Err(if after == now {
-                Fail::Problem("The controller refused the change. Nothing was written.")
+                Fail::Problem(match self.wire.transport {
+                    Transport::Usb => "The controller refused the change over USB. Nothing was written. Try Bluetooth.",
+                    Transport::Ble => "The controller refused the change. Nothing was written.",
+                })
             } else {
                 Fail::Damaged
             });
         }
         if ok != Some(true) {
-            return Err(Fail::Problem("The controller didn't confirm the write."));
+            return Err(Fail::Problem(match self.wire.transport {
+                Transport::Usb => "The controller didn't confirm the write over USB. Try Bluetooth.",
+                Transport::Ble => "The controller didn't confirm the write.",
+            }));
         }
         Ok(after)
     }
