@@ -2,16 +2,24 @@
 
 Changes the colors the Switch 2 shows for a Joy-Con 2 or Pro Controller 2, and backs up the controller's memory over Bluetooth. It can also back up the GameCube controller, which the console always shows in the same colors.
 
-![The app with both Joy-Cons connected](screenshot.png)
+![The app with a Pro Controller 2 in nine-color mode](screenshot.png)
 
-Only Joy-Con 2 colors have been changed on real hardware. Pro Controller 2 and GameCube support is untested.
+The console reads a controller's colors in one of three modes, and the app can switch between them:
+
+- Stock colors: the console ignores the stored colors.
+- 4 colors: what most controllers leave the factory with. The console uses the accent for several parts.
+- 9 colors on Pro Controller 2, 5 on Joy-Con 2: every part has its own. The Zelda Pro Controller 2 uses this mode.
+
+Clicking Original and then Write colors puts back the factory mode and colors.
+
+Only four-color writes to Joy-Con 2 have been tried on real hardware. Switching modes, Pro Controller 2 writes and GameCube support are untested.
 
 ## Use
 
 1. [Download](../../releases/latest) the app for Windows, macOS or Linux. On a Mac, allow it under System Settings > Privacy & Security > Open Anyway.
 2. Click Connect and hold SYNC on the controller. Don't add it in the system's Bluetooth settings.
 3. Click Back up. This takes 17 minutes or more, and resumes if the connection drops.
-4. Pick the colors and click Write colors.
+4. Pick a mode and colors, then click Write colors.
 5. Pair the controller with the console again.
 
 Backups contain the controller's serial number and Bluetooth pairing keys, so keep them private.

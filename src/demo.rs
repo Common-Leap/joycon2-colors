@@ -40,7 +40,7 @@ pub fn image(kind: Kind) -> Vec<u8> {
     d[AREA..AREA + 2].copy_from_slice(&[1, 0]);
     d[AREA + 2..AREA + 18].copy_from_slice(serial);
     d[AREA + 18..AREA + 25].copy_from_slice(&[0x7E, 5, pid, 0x20, 1, 8, form]);
-    d[COLORS_AT..][..12].copy_from_slice(crate::ui::stock(kind, 4).as_flattened());
+    d[COLORS_AT..][..12].copy_from_slice(stock(kind).as_flattened());
     d[0x130A8..0x130B1].copy_from_slice(b"calibrate");
     d
 }

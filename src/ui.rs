@@ -2,11 +2,13 @@ use crate::{joycon::*, radio::Radio, store::Store, worker::*};
 use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Pos2, Rect, RichText, Stroke, Vec2, vec2};
 use std::{sync::Arc, time::Duration};
 
-/// What each stored color is for. The order is the one in memory.
+/// What each color is for. The order is the one in memory.
 fn names(kind: Kind, n: usize) -> &'static [&'static str] {
     match (kind, n) {
-        (Kind::GameCube, _) => &[],
-        (Kind::Pro, 9) => &[
+        (Kind::GameCube, _) | (_, 0) => &[],
+        (Kind::Pro, 4) => &["Body", "Buttons", "Accent", "Grips"],
+        (_, 4) => &["Body", "Buttons", "Accent", "Stick"],
+        (Kind::Pro, _) => &[
             "Body",
             "Buttons",
             "Top bar",
@@ -17,42 +19,8 @@ fn names(kind: Kind, n: usize) -> &'static [&'static str] {
             "Left stick ring",
             "Right stick ring",
         ],
-        (Kind::Pro, _) => &["Body", "Buttons", "Accent", "Grips"],
-        (_, 5) => &["Body", "Buttons", "Stick ring", "Stick", "Rail"],
-        _ => &["Body", "Buttons", "Accent", "Stick"],
+        _ => &["Body", "Buttons", "Stick ring", "Stick", "Rail"],
     }
-}
-
-/// The ones that a controller with four colors shows in its accent.
-fn accents(n: usize) -> &'static [usize] {
-    match n {
-        9 => &[2, 4, 5, 7, 8],
-        5 => &[2, 4],
-        4 => &[2],
-        _ => &[],
-    }
-}
-
-/// The colors of the drawn parts, as the console makes them from four stored ones.
-fn parts(kind: Kind, c: &Colors) -> Colors {
-    match (kind, c.len()) {
-        (Kind::Pro, 4) => [0, 1, 2, 3, 2, 2, 0, 2, 2].map(|i| c[i]).to_vec(),
-        (_, 4) => [0, 1, 2, 3, 2].map(|i| c[i]).to_vec(),
-        _ => c.clone(),
-    }
-}
-
-const WHITE: [u8; 3] = [0xE6; 3];
-
-/// What the console shows for a controller without colors of its own.
-pub fn stock(kind: Kind, n: usize) -> Colors {
-    let four = match kind {
-        Kind::Left => vec![[0x32; 3], [0xAA; 3], [0x9B, 0xE1, 0xE6], [0x32; 3]],
-        Kind::Right => vec![[0x32; 3], [0xAA; 3], [0xFF, 0x8C, 0x5F], [0x32; 3]],
-        Kind::Pro => vec![[0x23; 3], [0xA0; 3], [0xE6; 3], [0x32; 3]],
-        Kind::GameCube => vec![[0; 3]; 4],
-    };
-    if n > 4 { parts(kind, &four) } else { four }
 }
 
 pub fn parse_hex(s: &str) -> Option<[u8; 3]> {
@@ -76,6 +44,9 @@ fn rgb(c: &[u8; 3]) -> Color32 {
 struct Pane {
     kind: Kind,
     worker: Worker,
+    /// How many colors the console should read.
+    mode: usize,
+    /// One for each part, whatever the mode.
     draft: Colors,
     text: Vec<String>,
     edited: bool,
@@ -115,8 +86,10 @@ impl App {
         let panes = Kind::ALL.map(|kind| {
             let ctx = cc.egui_ctx.clone();
             let worker = spawn(rt.handle(), kind, radio.clone(), store.clone(), move || ctx.request_repaint());
-            let draft = stock(kind, 4);
-            Pane { kind, worker, text: draft.iter().map(hex).collect(), draft, edited: false, last: Default::default() }
+            let mut pane =
+                Pane { kind, worker, mode: 4, draft: vec![], text: vec![], edited: false, last: Default::default() };
+            pane.load(stock(kind));
+            pane
         });
         Self { panes, tab: 0, store, rt }
     }
@@ -154,17 +127,24 @@ impl eframe::App for App {
 
 impl Pane {
     fn load(&mut self, c: Colors) {
-        self.text = c.iter().map(hex).collect();
-        self.draft = c;
+        self.mode = c.len();
+        self.set_parts(spread(self.kind, &c));
+    }
+
+    fn set_parts(&mut self, parts: Colors) {
+        self.text = parts.iter().map(hex).collect();
+        self.draft = parts;
+    }
+
+    fn chosen(&self) -> Colors {
+        self.draft[..self.mode].to_vec()
     }
 
     fn show(&mut self, ui: &mut egui::Ui, store: &Store) {
         let v = self.worker.view.lock().unwrap().clone();
-        // Shown even if the console doesn't use the stored colors, but not editable then.
-        let fixed = v.colors.as_ref().is_some_and(|c| c.is_empty());
+        let fixed = v.fixed;
         if let Some(c) = v.colors.clone() {
-            let c = if fixed { stock(self.kind, 4) } else { c };
-            let new = v.serial != self.last.0 && (!self.edited || fixed || c.len() != self.draft.len());
+            let new = v.serial != self.last.0 && (!self.edited || fixed);
             let written = self.last.1 == Phase::Write && v.phase == Phase::Ready && v.message.is_none();
             if new || written {
                 self.load(c);
@@ -196,10 +176,11 @@ impl Pane {
             ui.heading(RichText::new(name).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(state));
         });
+        let shown = spread(self.kind, &self.chosen());
         match self.kind {
-            Kind::Pro => draw_pro(ui, &parts(self.kind, &self.draft)),
+            Kind::Pro => draw_pro(ui, &shown),
             Kind::GameCube => {}
-            _ => draw_joycon(ui, self.kind, &parts(self.kind, &self.draft)),
+            _ => draw_joycon(ui, self.kind, &shown),
         }
 
         if self.kind != Kind::GameCube {
@@ -229,9 +210,9 @@ impl Pane {
             }
             Phase::Ready => {
                 let saved = !v.backups.is_empty();
-                let bad = self.text.iter().any(|t| parse_hex(t).is_none());
+                let bad = self.text[..self.mode].iter().any(|t| parse_hex(t).is_none());
                 let why = if fixed {
-                    "The console doesn't use the colors stored on this controller"
+                    "This controller's colors can't be changed"
                 } else if !saved {
                     "Back up this controller first"
                 } else if v.stuck {
@@ -241,11 +222,11 @@ impl Pane {
                 } else {
                     "The controller already has these colors"
                 };
-                let can = saved && !v.stuck && !bad && !fixed && v.colors.as_ref() != Some(&self.draft);
+                let can = saved && !v.stuck && !bad && !fixed && v.colors != Some(self.chosen());
                 if self.kind != Kind::GameCube
                     && main_button(ui, can, "Write colors").on_disabled_hover_text(why).clicked()
                 {
-                    send(Cmd::Write(self.draft.clone()));
+                    send(Cmd::Write(self.chosen()));
                 }
                 if if saved { ui.button("Back up") } else { main_button(ui, true, "Back up") }.clicked() {
                     send(Cmd::Backup);
@@ -273,35 +254,47 @@ impl Pane {
     }
 
     fn edit(&mut self, ui: &mut egui::Ui, v: &View) {
-        let n = self.draft.len();
-        // Nine colors go in pairs, with both stick rings in one row.
-        let rows: &[&[usize]] = match n {
-            9 => &[&[0, 1], &[2, 3], &[4, 5], &[7, 8], &[6]],
-            5 => &[&[0], &[1], &[2], &[3], &[4]],
-            _ => &[&[0], &[1], &[2], &[3]],
+        let all = self.kind.parts();
+        let mut mode = self.mode;
+        ui.horizontal(|ui| {
+            for (n, hint) in [
+                (0, "The console ignores the stored colors"),
+                (4, "The console uses the accent for several parts"),
+                (all, "The console reads a color for each part"),
+            ] {
+                let name = if n == 0 { "Stock colors".into() } else { format!("{n} colors") };
+                ui.selectable_value(&mut mode, n, name).on_hover_text(hint);
+            }
+        });
+        if mode != self.mode {
+            self.mode = mode;
+            self.edited = true;
+            let parts = if mode == 4 { spread(self.kind, &self.draft[..4]) } else { self.draft.clone() };
+            self.set_parts(parts);
+        }
+        // Pro colors go in pairs, with both stick rings in one row.
+        let rows: &[&[usize]] = match (self.kind, mode) {
+            (_, 0) => &[],
+            (Kind::Pro, 4) => &[&[0, 1], &[2, 3]],
+            (Kind::Pro, _) => &[&[0, 1], &[2, 3], &[4, 5], &[7, 8], &[6]],
+            (_, 4) => &[&[0], &[1], &[2], &[3]],
+            _ => &[&[0], &[1], &[2], &[3], &[4]],
         };
-        egui::Grid::new(("colors", n)).num_columns(3 * rows[0].len()).spacing([10.0, 6.0]).show(ui, |ui| {
+        let columns = if self.kind == Kind::Pro { 6 } else { 3 };
+        egui::Grid::new(("colors", mode)).num_columns(columns).spacing([10.0, 6.0]).show(ui, |ui| {
             for row in rows {
                 for i in *row {
-                    self.edit_one(ui, *i, names(self.kind, n)[*i]);
+                    self.edit_one(ui, *i, names(self.kind, mode)[*i]);
                 }
                 ui.end_row();
             }
         });
-        ui.horizontal(|ui| {
-            if ui.button("Original").on_hover_text("The colors in the oldest backup").clicked() {
-                let first = v.backups.first().map(|b| b.colors.clone()).filter(|c| c.len() == n);
-                self.load(first.unwrap_or_else(|| stock(self.kind, n)));
-                self.edited = true;
-            }
-            if ui.button("White").on_hover_text("Sets the accent to white").clicked() {
-                for i in accents(n) {
-                    self.draft[*i] = WHITE;
-                    self.text[*i] = hex(&WHITE);
-                }
-                self.edited = true;
-            }
-        });
+        let original = ui.horizontal(|ui| ui.button("Original")).inner;
+        if original.on_hover_text("The mode and colors in the oldest backup").clicked() {
+            let first = v.backups.first().map(|b| b.colors.clone());
+            self.load(first.unwrap_or_else(|| stock(self.kind)));
+            self.edited = true;
+        }
     }
 
     fn edit_one(&mut self, ui: &mut egui::Ui, i: usize, name: &str) {
@@ -619,7 +612,7 @@ pub fn icon() -> egui::IconData {
         let (cx, cy) = ((d - 14.0).max(0.0), (18.0 - y).max(y - 46.0).max(0.0));
         let inside = d > 2.0 && cx.hypot(cy) < 14.0;
         let dot = (d - 15.0).hypot(y - if kind == Kind::Left { 24.0 } else { 38.0 }) < 6.0;
-        let c = if dot { [0x32; 3] } else { stock(kind, 4)[2] };
+        let c = if dot { [0x32; 3] } else { stock(kind)[2] };
         rgba.extend([c[0], c[1], c[2], if inside { 255 } else { 0 }]);
     }
     egui::IconData { rgba, width: N as u32, height: N as u32 }
