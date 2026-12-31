@@ -1,4 +1,4 @@
-use crate::{demo::*, joycon::*, radio::Radio, store::*, ui, worker::*};
+use crate::{demo::*, dump::Dump, joycon::*, radio::Radio, store::*, ui, worker::*};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex, atomic::AtomicU32},
@@ -267,4 +267,51 @@ fn hex_colors() {
     for bad in ["", "#fff", "+12345", "#gggggg", "1234567", "ééé"] {
         assert_eq!(ui::parse_hex(bad), None, "{bad}");
     }
+}
+
+#[test]
+fn dump_files() {
+    let dir = std::env::temp_dir().join(format!("joycon2-dump-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::new(dir.join("store"));
+    for kind in Kind::ALL {
+        let (from, to) = (dir.join("a.bin"), dir.join(format!("{}.bin", kind.name())));
+        let img = image(kind);
+        std::fs::write(&from, &img).unwrap();
+        let d = Dump::open(&from).unwrap();
+        assert_eq!((d.id.kind, d.new_name().as_str()), (kind, "a-edited.bin"));
+        for n in [0, 4, kind.parts()] {
+            let saved = d.save(&many(n), &to, &store);
+            if kind == Kind::GameCube {
+                assert!(saved.is_err() && !to.exists());
+                continue;
+            }
+            saved.unwrap();
+            let new = Dump::open(&to).unwrap();
+            assert_eq!(new.id.colors, many(n));
+            // Nothing outside the type and colors changes.
+            let look = AREA + kind.look_range().start..AREA + kind.look_range().end;
+            let mut b = std::fs::read(&to).unwrap();
+            b[look.clone()].copy_from_slice(&img[look]);
+            assert!(b == img);
+        }
+        if kind != Kind::GameCube {
+            d.save(&d.id.colors, &to, &store).unwrap();
+            assert!(std::fs::read(&to).unwrap() == img);
+        }
+        assert!(std::fs::read(&from).unwrap() == img);
+        // Backups stay as they are, and nothing is added next to them.
+        let backup = store.add(&img).unwrap();
+        let d = Dump::open(&backup).unwrap();
+        for to in [backup.clone(), backup.with_file_name("new.bin")] {
+            assert!(d.save(&many(4), &to, &store).is_err());
+        }
+        assert!(load(&backup).unwrap() == img);
+    }
+    for bad in [vec![], vec![0; SIZE], vec![0xFF; SIZE], image(Kind::Pro)[1..].to_vec()] {
+        std::fs::write(dir.join("bad.bin"), bad).unwrap();
+        assert!(Dump::open(&dir.join("bad.bin")).is_err());
+    }
+    assert!(Dump::open(&dir.join("none.bin")).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
 }

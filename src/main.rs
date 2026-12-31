@@ -3,6 +3,7 @@
 mod att;
 #[cfg(any(test, feature = "demo"))]
 mod demo;
+mod dump;
 mod joycon;
 mod radio;
 mod store;
@@ -34,18 +35,20 @@ fn main() -> eframe::Result {
     } else {
         (radio, root)
     };
+    // A dump can be given as an argument.
+    let file = std::env::args_os().skip(1).find(|a| a != "--demo").map(std::path::PathBuf::from);
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Joy-Con 2 colors")
             .with_app_id("joycon2-colors")
             .with_icon(ui::icon())
-            .with_inner_size([760.0, 790.0])
-            .with_min_inner_size([680.0, 480.0]),
+            .with_inner_size([760.0, 750.0])
+            .with_min_inner_size([760.0, 480.0]),
         ..Default::default()
     };
     eframe::run_native(
         "joycon2-colors",
         options,
-        Box::new(|cc| Ok(Box::new(ui::App::new(cc, radio, store::Store::new(root))))),
+        Box::new(|cc| Ok(Box::new(ui::App::new(cc, radio, store::Store::new(root), file)))),
     )
 }

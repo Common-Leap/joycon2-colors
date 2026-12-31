@@ -1,6 +1,6 @@
 [package]
 name = "joycon2-colors"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 description = "Change the colors of Switch 2 controllers and back up their memory"
 
@@ -13,6 +13,7 @@ btleplug = "0.13.7"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 futures = { version = "0.3", default-features = false }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 sha2 = "0.10"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 uuid = "1"

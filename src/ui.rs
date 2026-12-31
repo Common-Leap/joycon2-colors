@@ -1,6 +1,10 @@
-use crate::{joycon::*, radio::Radio, store::Store, worker::*};
+use crate::{dump::Dump, joycon::*, radio::Radio, store::Store, worker::*};
 use eframe::egui::{self, Align, Color32, CornerRadius, Layout, Pos2, Rect, RichText, Stroke, Vec2, vec2};
-use std::{sync::Arc, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::{Arc, mpsc},
+    time::Duration,
+};
 
 /// What each color is for. The order is the one in memory.
 fn names(kind: Kind, n: usize) -> &'static [&'static str] {
@@ -41,29 +45,41 @@ fn rgb(c: &[u8; 3]) -> Color32 {
     Color32::from_rgb(c[0], c[1], c[2])
 }
 
-struct Pane {
+/// The colors being edited, with their picture.
+struct Editor {
     kind: Kind,
-    worker: Worker,
     /// How many colors the console should read.
     mode: usize,
     /// One for each part, whatever the mode.
     draft: Colors,
+    /// The parts as they were before four colors were spread over them.
+    aside: Colors,
     text: Vec<String>,
     edited: bool,
+}
+
+struct Pane {
+    kind: Kind,
+    worker: Worker,
+    ed: Editor,
     /// Serial and phase of the last frame, to notice a new Joy-Con or a finished write.
     last: (String, Phase),
 }
 
+const DUMP: usize = 4;
+const FIXED_PICTURE: &str = "The console always shows this controller in the same colors.";
+
 pub struct App {
     panes: [Pane; 4],
-    /// The first pane on the open tab.
+    /// The first pane on the open tab, or `DUMP`.
     tab: usize,
+    dumps: DumpPane,
     store: Arc<Store>,
     rt: tokio::runtime::Runtime,
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext, radio: Radio, store: Store) -> Self {
+    pub fn new(cc: &eframe::CreationContext, radio: Radio, store: Store, file: Option<PathBuf>) -> Self {
         cc.egui_ctx.all_styles_mut(|s| {
             s.spacing.button_padding = vec2(14.0, 8.0);
             s.spacing.item_spacing = vec2(8.0, 10.0);
@@ -86,24 +102,38 @@ impl App {
         let panes = Kind::ALL.map(|kind| {
             let ctx = cc.egui_ctx.clone();
             let worker = spawn(rt.handle(), kind, radio.clone(), store.clone(), move || ctx.request_repaint());
-            let mut pane =
-                Pane { kind, worker, mode: 4, draft: vec![], text: vec![], edited: false, last: Default::default() };
-            pane.load(stock(kind));
-            pane
+            Pane { kind, worker, ed: Editor::new(kind, stock(kind)), last: Default::default() }
         });
-        Self { panes, tab: 0, store, rt }
+        let mut dumps = DumpPane::default();
+        if let Some(f) = &file {
+            dumps.open(f);
+        }
+        Self { panes, tab: if file.is_some() { DUMP } else { 0 }, dumps, store, rt }
     }
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         egui::CentralPanel::default().frame(egui::Frame::central_panel(ui.style()).inner_margin(16)).show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    for (tab, name) in [(0, "Joy-Con 2"), (2, "Pro Controller 2"), (3, "GameCube")] {
+                    for (tab, name) in [(0, "Joy-Con 2"), (2, "Pro Controller 2"), (3, "GameCube"), (DUMP, "Dump file")]
+                    {
                         ui.selectable_value(&mut self.tab, tab, name);
                     }
                 });
+                if self.tab == DUMP {
+                    // A pane that is writing loads its own colors when it's done.
+                    let busy =
+                        Kind::ALL.map(|k| self.panes[k as usize].worker.view.lock().unwrap().phase == Phase::Write);
+                    if let Some((kind, colors)) = self.dumps.show(ui, frame, &self.store, self.rt.handle(), busy) {
+                        let ed = &mut self.panes[kind as usize].ed;
+                        ed.load(colors);
+                        ed.edited = true;
+                        self.tab = if kind == Kind::Right { 0 } else { kind as usize };
+                    }
+                    return;
+                }
                 let open = if self.tab == 0 { &mut self.panes[..2] } else { &mut self.panes[self.tab..][..1] };
                 let gap = std::mem::replace(&mut ui.spacing_mut().item_spacing.x, 32.0);
                 ui.columns(open.len(), |c| {
@@ -126,29 +156,15 @@ impl eframe::App for App {
 }
 
 impl Pane {
-    fn load(&mut self, c: Colors) {
-        self.mode = c.len();
-        self.set_parts(spread(self.kind, &c));
-    }
-
-    fn set_parts(&mut self, parts: Colors) {
-        self.text = parts.iter().map(hex).collect();
-        self.draft = parts;
-    }
-
-    fn chosen(&self) -> Colors {
-        self.draft[..self.mode].to_vec()
-    }
-
     fn show(&mut self, ui: &mut egui::Ui, store: &Store) {
         let v = self.worker.view.lock().unwrap().clone();
         let fixed = v.fixed;
         if let Some(c) = v.colors.clone() {
-            let new = v.serial != self.last.0 && (!self.edited || fixed);
+            let new = v.serial != self.last.0 && (!self.ed.edited || fixed);
             let written = self.last.1 == Phase::Write && v.phase == Phase::Ready && v.message.is_none();
             if new || written {
-                self.load(c);
-                self.edited = false;
+                self.ed.load(c);
+                self.ed.edited = false;
             }
         }
         self.last = (v.serial.clone(), v.phase);
@@ -170,21 +186,24 @@ impl Pane {
             let name = match self.kind {
                 Kind::Left => "Left",
                 Kind::Right => "Right",
-                Kind::Pro => "Pro Controller 2",
-                Kind::GameCube => "GameCube controller",
+                k => title(k),
             };
             ui.heading(RichText::new(name).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(state));
         });
-        let shown = spread(self.kind, &self.chosen());
-        match self.kind {
-            Kind::Pro => draw_pro(ui, &shown),
-            Kind::GameCube => {}
-            _ => draw_joycon(ui, self.kind, &shown),
-        }
+        self.ed.picture(ui);
 
         if self.kind != Kind::GameCube {
-            ui.add_enabled_ui(v.phase != Phase::Write && !fixed, |ui| self.edit(ui, &v));
+            ui.add_enabled_ui(v.phase != Phase::Write && !fixed, |ui| {
+                let (original, hint) = match (v.backups.first(), &v.colors) {
+                    (Some(b), _) => (Some(&b.colors), "The mode and colors in the oldest backup"),
+                    (None, Some(c)) => (Some(c), "The mode and colors on the controller"),
+                    _ => (None, "The colors of an ordinary controller"),
+                };
+                self.ed.edit(ui, original, hint)
+            });
+        } else {
+            ui.label(FIXED_PICTURE);
         }
 
         let send = |c| drop(self.worker.tx.send(c));
@@ -210,7 +229,7 @@ impl Pane {
             }
             Phase::Ready => {
                 let saved = !v.backups.is_empty();
-                let bad = self.text[..self.mode].iter().any(|t| parse_hex(t).is_none());
+                let bad = self.ed.bad();
                 let why = if fixed {
                     "This controller's colors can't be changed"
                 } else if !saved {
@@ -222,11 +241,11 @@ impl Pane {
                 } else {
                     "The controller already has these colors"
                 };
-                let can = saved && !v.stuck && !bad && !fixed && v.colors != Some(self.chosen());
+                let can = saved && !v.stuck && !bad && !fixed && v.colors != Some(self.ed.chosen());
                 if self.kind != Kind::GameCube
                     && main_button(ui, can, "Write colors").on_disabled_hover_text(why).clicked()
                 {
-                    send(Cmd::Write(self.chosen()));
+                    send(Cmd::Write(self.ed.chosen()));
                 }
                 if if saved { ui.button("Back up") } else { main_button(ui, true, "Back up") }.clicked() {
                     send(Cmd::Backup);
@@ -252,8 +271,59 @@ impl Pane {
             });
         }
     }
+}
 
-    fn edit(&mut self, ui: &mut egui::Ui, v: &View) {
+impl Editor {
+    fn new(kind: Kind, c: Colors) -> Self {
+        let mut e = Self { kind, mode: 4, draft: vec![], aside: vec![], text: vec![], edited: false };
+        e.load(c);
+        e
+    }
+
+    fn load(&mut self, c: Colors) {
+        self.mode = c.len();
+        self.set_parts(spread(self.kind, &c));
+        self.aside = self.draft.clone();
+    }
+
+    /// Four colors carry over to all parts, unless they weren't edited: then the parts
+    /// get back the colors they had.
+    fn set_mode(&mut self, mode: usize) {
+        let four = |c: &Colors| c[..4].to_vec();
+        if self.mode == 4 && mode != 4 {
+            let same = four(&self.aside) == four(&self.draft);
+            self.set_parts(if same { self.aside.clone() } else { spread(self.kind, &four(&self.draft)) });
+        } else if self.mode != 4 && mode == 4 {
+            self.aside = self.draft.clone();
+            self.set_parts(spread(self.kind, &four(&self.draft)));
+        }
+        self.mode = mode;
+    }
+
+    fn set_parts(&mut self, parts: Colors) {
+        self.text = parts.iter().map(hex).collect();
+        self.draft = parts;
+    }
+
+    fn chosen(&self) -> Colors {
+        self.draft[..self.mode].to_vec()
+    }
+
+    fn bad(&self) -> bool {
+        self.text[..self.mode].iter().any(|t| parse_hex(t).is_none())
+    }
+
+    fn picture(&self, ui: &mut egui::Ui) {
+        let shown = spread(self.kind, &self.chosen());
+        match self.kind {
+            Kind::Pro => draw_pro(ui, &shown),
+            Kind::GameCube => {}
+            _ => draw_joycon(ui, self.kind, &shown),
+        }
+    }
+
+    /// `original` is what the button of that name goes back to.
+    fn edit(&mut self, ui: &mut egui::Ui, original: Option<&Colors>, original_hint: &str) {
         let all = self.kind.parts();
         let mut mode = self.mode;
         ui.horizontal(|ui| {
@@ -262,19 +332,26 @@ impl Pane {
                 (4, "The console uses the accent for several parts"),
                 (all, "The console reads a color for each part"),
             ] {
-                let name = if n == 0 { "Stock colors".into() } else { format!("{n} colors") };
+                let name = if n == 0 { "Stock".into() } else { format!("{n} colors") };
                 ui.selectable_value(&mut mode, n, name).on_hover_text(hint);
             }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Original").on_hover_text(original_hint).clicked() {
+                    self.load(original.cloned().unwrap_or_else(|| stock(self.kind)));
+                    self.edited = true;
+                    mode = self.mode;
+                }
+            });
         });
         if mode != self.mode {
-            self.mode = mode;
+            self.set_mode(mode);
             self.edited = true;
-            let parts = if mode == 4 { spread(self.kind, &self.draft[..4]) } else { self.draft.clone() };
-            self.set_parts(parts);
+        }
+        if mode == 0 {
+            return;
         }
         // Pro colors go in pairs, with both stick rings in one row.
         let rows: &[&[usize]] = match (self.kind, mode) {
-            (_, 0) => &[],
             (Kind::Pro, 4) => &[&[0, 1], &[2, 3]],
             (Kind::Pro, _) => &[&[0, 1], &[2, 3], &[4, 5], &[7, 8], &[6]],
             (_, 4) => &[&[0], &[1], &[2], &[3]],
@@ -289,12 +366,6 @@ impl Pane {
                 ui.end_row();
             }
         });
-        let original = ui.horizontal(|ui| ui.button("Original")).inner;
-        if original.on_hover_text("The mode and colors in the oldest backup").clicked() {
-            let first = v.backups.first().map(|b| b.colors.clone());
-            self.load(first.unwrap_or_else(|| stock(self.kind)));
-            self.edited = true;
-        }
     }
 
     fn edit_one(&mut self, ui: &mut egui::Ui, i: usize, name: &str) {
@@ -318,6 +389,184 @@ impl Pane {
                 self.draft[i] = c;
             }
         }
+    }
+}
+
+fn title(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Left => "Left Joy-Con 2",
+        Kind::Right => "Right Joy-Con 2",
+        Kind::Pro => "Pro Controller 2",
+        Kind::GameCube => "GameCube controller",
+    }
+}
+
+enum Picked {
+    Open(PathBuf),
+    Save(PathBuf),
+    Nothing,
+}
+
+/// The tab for dump files. Works without a controller.
+#[derive(Default)]
+struct DumpPane {
+    dump: Option<(Dump, Editor)>,
+    /// Set while a file dialog is open.
+    asking: Option<mpsc::Receiver<Picked>>,
+    /// What happened last, and whether it went well.
+    message: Option<(bool, String)>,
+}
+
+impl DumpPane {
+    fn open(&mut self, path: &std::path::Path) {
+        self.message = match Dump::open(path) {
+            Ok(d) => {
+                let mut ed = Editor::new(d.id.kind, stock(d.id.kind));
+                if !d.id.fixed {
+                    ed.load(d.id.colors.clone());
+                }
+                self.dump = Some((d, ed));
+                None
+            }
+            Err(e) => Some((false, text_of(e))),
+        };
+    }
+
+    fn save(&mut self, path: &std::path::Path, store: &Store) {
+        let Some((dump, ed)) = &self.dump else { return };
+        self.message = Some(match dump.save(&ed.chosen(), path, store) {
+            Ok(()) => (true, format!("Saved {}", path.display())),
+            Err(e) => (false, text_of(e)),
+        });
+    }
+
+    /// Asks for a file without holding up the window. `name` is for saving.
+    fn ask(
+        &mut self,
+        ui: &egui::Ui,
+        frame: &eframe::Frame,
+        store: &Store,
+        rt: &tokio::runtime::Handle,
+        name: Option<String>,
+    ) {
+        let mut d = rfd::AsyncFileDialog::new().set_parent(frame).add_filter("Controller dump", &["bin"]);
+        // Starts at the open dump, or at the app's backups, whose folder is hard to find.
+        let dir = self.dump.as_ref().map_or(Some(&*store.root), |d| d.0.path.parent());
+        if let Some(dir) = dir.filter(|d| d.is_absolute() && d.exists()) {
+            d = d.set_directory(dir);
+        }
+        let (tx, rx) = mpsc::channel();
+        self.asking = Some(rx);
+        let ctx = ui.ctx().clone();
+        // macOS needs the dialog to be made here, on the main thread.
+        let answer: std::pin::Pin<Box<dyn Future<Output = Picked> + Send>> = match name {
+            Some(n) => {
+                let f = d.set_file_name(n).save_file();
+                Box::pin(async { f.await.map_or(Picked::Nothing, |f| Picked::Save(f.path().into())) })
+            }
+            None => {
+                let f = d.pick_file();
+                Box::pin(async { f.await.map_or(Picked::Nothing, |f| Picked::Open(f.path().into())) })
+            }
+        };
+        rt.spawn(async move {
+            let _ = tx.send(answer.await);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Returns colors to copy to a controller's tab.
+    fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        frame: &eframe::Frame,
+        store: &Store,
+        rt: &tokio::runtime::Handle,
+        busy: [bool; 4],
+    ) -> Option<(Kind, Colors)> {
+        let answer = self.asking.as_ref().map(|a| a.try_recv());
+        if !matches!(answer, None | Some(Err(mpsc::TryRecvError::Empty))) {
+            self.asking = None;
+        }
+        match answer {
+            Some(Ok(Picked::Open(p))) => self.open(&p),
+            Some(Ok(Picked::Save(p))) => self.save(&p, store),
+            _ => {}
+        }
+        if let Some(p) = ui.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()))
+            && self.asking.is_none()
+        {
+            self.open(&p);
+        }
+
+        let free = self.asking.is_none();
+        let (mut open, mut save, mut copy) = (false, None, None);
+        if let Some((dump, ed)) = &mut self.dump {
+            ui.horizontal(|ui| {
+                ui.heading(RichText::new(title(ed.kind)).strong());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add(egui::Label::new(dump.file_name()).truncate()).on_hover_text(format!(
+                        "{}\nSerial number {}",
+                        dump.path.display(),
+                        dump.id.serial
+                    ));
+                });
+            });
+            ed.picture(ui);
+            if ed.kind != Kind::GameCube {
+                ui.push_id("dump", |ui| {
+                    ui.add_enabled_ui(free && !dump.id.fixed, |ui| {
+                        ed.edit(ui, Some(&dump.id.colors), "The mode and colors in the opened file")
+                    })
+                });
+            } else {
+                ui.label(FIXED_PICTURE);
+            }
+            ui.horizontal(|ui| {
+                let why = if dump.id.fixed {
+                    "This controller's colors can't be changed"
+                } else if ed.bad() {
+                    "One of the color codes isn't valid"
+                } else {
+                    "Choose a file in the open dialog"
+                };
+                let can = free && !dump.id.fixed && !ed.bad();
+                if ed.kind != Kind::GameCube && main_button(ui, can, "Save as").on_disabled_hover_text(why).clicked() {
+                    save = Some(dump.new_name());
+                }
+                let targets: &[(Kind, &str)] = match ed.kind {
+                    Kind::GameCube => &[],
+                    Kind::Pro => &[(Kind::Pro, "Copy to controller")],
+                    _ => &[(Kind::Left, "Copy to left"), (Kind::Right, "Copy to right")],
+                };
+                for (kind, name) in targets {
+                    let hint = "Puts the mode and colors on the controller's tab, where you can write them";
+                    let button = ui.add_enabled(can && !busy[*kind as usize], egui::Button::new(*name));
+                    if button.on_hover_text(hint).clicked() {
+                        copy = Some((*kind, ed.chosen()));
+                    }
+                }
+                open = ui.add_enabled(free, egui::Button::new("Open another")).clicked();
+            });
+        } else {
+            ui.label("Open a 2 MB controller dump to see its colors and save a copy with different ones.");
+            open = main_button(ui, free, "Open dump").clicked();
+        }
+        if open || save.is_some() {
+            self.ask(ui, frame, store, rt, save);
+        }
+        if let Some((good, m)) = &self.message {
+            let color = if *good { ui.visuals().text_color() } else { ui.visuals().error_fg_color };
+            ui.colored_label(color, m);
+        }
+        copy
+    }
+}
+
+fn text_of(e: Fail) -> String {
+    match e {
+        Fail::Problem(t) => t.into(),
+        e => format!("{e:?}"),
     }
 }
 
@@ -616,4 +865,22 @@ pub fn icon() -> egui::IconData {
         rgba.extend([c[0], c[1], c[2], if inside { 255 } else { 0 }]);
     }
     egui::IconData { rgba, width: N as u32, height: N as u32 }
+}
+
+#[test]
+fn modes_keep_the_parts() {
+    let nine: Colors = (0..9).map(|i| [i; 3]).collect();
+    let mut e = Editor::new(Kind::Pro, nine.clone());
+    // Looking at the other modes loses nothing.
+    for mode in [4, 0, 4, 9, 0, 9] {
+        e.set_mode(mode);
+        assert_eq!(e.chosen(), nine[..mode]);
+    }
+    // An accent chosen with four colors goes to every part that shows it.
+    e.set_mode(4);
+    e.draft[2] = [99; 3];
+    let shown = spread(Kind::Pro, &e.chosen());
+    e.set_mode(0);
+    e.set_mode(9);
+    assert_eq!(e.chosen(), shown);
 }
