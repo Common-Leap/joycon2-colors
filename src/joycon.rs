@@ -18,7 +18,10 @@ pub const COLORS_AT: usize = 0x1_3019;
 pub const LIGHT: [u8; 16] = [9, 0x91, 1, 7, 0, 8, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
 const LIGHT_EVERY: Duration = Duration::from_secs(10);
 
-/// As many as the controller stores. Empty if the console doesn't use them.
+/// The bytes that hold the look: the type, then as many colors as any controller has.
+pub const LOOK_MAX: usize = 1 + 9 * 3;
+
+/// As many as the console reads: none in stock mode, four, or one for each part it draws.
 pub type Colors = Vec<[u8; 3]>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -71,6 +74,90 @@ impl Kind {
             _ => 5,
         }
     }
+
+    /// How many parts the console can color.
+    pub fn parts(self) -> usize {
+        match self {
+            Self::GameCube => 0,
+            Self::Pro => 9,
+            _ => 5,
+        }
+    }
+
+    /// The type byte that makes the console read this many colors. Four is what ordinary
+    /// controllers leave the factory with. The Zelda Pro Controller 2 has 4, for nine. For
+    /// five on Joy-Con 2 this is the lowest one that firmware 23.0.1 accepts.
+    fn form(self, colors: usize) -> u8 {
+        match (self, colors) {
+            (_, 0) => 0,
+            (Self::Pro, 4) => 1,
+            (_, 4) => 2,
+            (Self::Pro, _) => 4,
+            _ => 5,
+        }
+    }
+
+    /// Where the type and colors are in the area that starts at 0x13000.
+    pub fn look_range(self) -> std::ops::Range<usize> {
+        TYPE_AT - AREA..COLORS_AT - AREA + self.parts() * 3
+    }
+}
+
+/// The colors of all parts, as the console makes them from the ones it reads.
+pub fn spread(kind: Kind, c: &[[u8; 3]]) -> Colors {
+    match (kind, c.len()) {
+        (_, 0) => spread(kind, &stock(kind)),
+        (Kind::Pro, 4) => [0, 1, 2, 3, 2, 2, 0, 2, 2].map(|i| c[i]).to_vec(),
+        (_, 4) => [0, 1, 2, 3, 2].map(|i| c[i]).to_vec(),
+        _ => c.to_vec(),
+    }
+}
+
+/// The four colors of the console's picture for a controller without its own.
+pub fn stock(kind: Kind) -> Colors {
+    match kind {
+        Kind::Left => vec![[0x32; 3], [0xAA; 3], [0x9B, 0xE1, 0xE6], [0x32; 3]],
+        Kind::Right => vec![[0x32; 3], [0xAA; 3], [0xFF, 0x8C, 0x5F], [0x32; 3]],
+        Kind::Pro => vec![[0x23; 3], [0xA0; 3], [0xE6; 3], [0x32; 3]],
+        Kind::GameCube => vec![[0; 3]; 4],
+    }
+}
+
+/// The GameCube controller is a fixed picture. A type that was never set is left alone.
+fn is_fixed(kind: Kind, look: &[u8]) -> bool {
+    kind == Kind::GameCube || look[0] == 0xFF
+}
+
+/// What the console reads from a type byte and the bytes after it.
+fn stored(kind: Kind, look: &[u8]) -> Colors {
+    look[1..1 + kind.stored(look[0]) * 3].as_chunks::<3>().0.to_vec()
+}
+
+/// The type and colors to store so that the console reads `colors`. `now` and `first` are
+/// the ones on the controller and in its oldest backup. Going back to the colors of that
+/// backup brings back its exact bytes.
+pub fn new_look(kind: Kind, now: &[u8], first: &[u8], colors: &Colors) -> Res<Vec<u8>> {
+    const FOUR: usize = 1 + 4 * 3;
+    let (n, old) = (colors.len(), kind.stored(now[0]));
+    if is_fixed(kind, now) || ![0, 4, kind.parts()].contains(&n) {
+        return Err(Fail::Problem("This controller's colors can't be changed."));
+    }
+    if !is_fixed(kind, first) && stored(kind, first) == *colors {
+        return Ok(first.to_vec());
+    }
+    let mut look = now.to_vec();
+    if n != old {
+        look[0] = kind.form(n);
+        if old == kind.parts() {
+            look[FOUR..].fill(0xFF);
+        } else if n == kind.parts() && now[FOUR..].iter().any(|b| ![0, 0xFF].contains(b)) {
+            return Err(Fail::Problem(
+                "The space for more colors isn't empty on this controller. Nothing was written.",
+            ));
+        }
+    }
+    look[1..1 + n * 3].copy_from_slice(colors.as_flattened());
+    Ok(look)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -123,6 +210,7 @@ pub fn read_cmd(addr: usize, transport: Transport) -> Vec<u8> {
 }
 
 pub fn write_cmd(type_and_colors: &[u8], transport: Transport) -> Vec<u8> {
+    assert!(type_and_colors.len() <= LOOK_MAX);
     let mut c = vec![
         2,
         0x91,
@@ -156,6 +244,8 @@ pub struct Id {
     pub kind: Kind,
     pub serial: String,
     pub colors: Colors,
+    /// The colors can't be changed.
+    pub fixed: bool,
 }
 
 /// Reads the factory block that starts at 0x13000.
@@ -166,19 +256,18 @@ pub fn identify(head: &[u8]) -> Res<Id> {
     let serial = String::from_utf8_lossy(&raw[..end]).into_owned();
     let kind = Kind::from_pid(le16(head, 0x14)).filter(|_| le16(head, 0x12) == 0x057E);
     let (Some(kind), true) = (kind, good_serial(&serial)) else { return Err(unknown) };
-    let n = kind.stored(head[TYPE_AT - AREA]);
-    let colors = head[COLORS_AT - AREA..][..n * 3].chunks(3).map(|c| [c[0], c[1], c[2]]).collect();
-    Ok(Id { kind, serial, colors })
+    let look = &head[kind.look_range()];
+    Ok(Id { kind, serial, colors: stored(kind, look), fixed: is_fixed(kind, look) })
 }
 
 pub fn good_serial(s: &str) -> bool {
     (8..=16).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
 }
 
-/// Compares two reads of the area that starts at 0x13000, apart from `n` colors.
-pub fn same_except_colors(a: &[u8], b: &[u8], n: usize) -> bool {
-    let (from, to) = (COLORS_AT - AREA, COLORS_AT - AREA + n * 3);
-    a.len() == b.len() && a[..from] == b[..from] && a[to..] == b[to..]
+/// Compares two reads of the area that starts at 0x13000, apart from the type and colors.
+pub fn same_except_look(a: &[u8], b: &[u8], kind: Kind) -> bool {
+    let r = kind.look_range();
+    a.len() == b.len() && a[..r.start] == b[..r.start] && a[r.end..] == b[r.end..]
 }
 
 /// Sends one command at a time: a controller drops overlapping ones.
@@ -264,15 +353,17 @@ impl Link {
     }
 
     /// Writes once, then reads the area back. `now` is the area as it is.
-    pub async fn write_colors(&mut self, now: &[u8], colors: &Colors) -> Res<Vec<u8>> {
-        let o = TYPE_AT - AREA;
-        let n = colors.len();
-        assert!((1..=9).contains(&n) && n == identify(now)?.colors.len());
+    pub async fn write_look(&mut self, now: &[u8], kind: Kind, look: &[u8]) -> Res<Vec<u8>> {
+        let r = kind.look_range();
+        assert!(kind.parts() > 0 && look.len() == r.len());
         let mut want = now.to_vec();
-        want[o + 1..o + 1 + n * 3].copy_from_slice(colors.as_flattened());
-        assert!(same_except_colors(&want, now, n));
+        want[r.clone()].copy_from_slice(look);
+        assert!(same_except_look(&want, now, kind));
+        // Only sends the colors in use or changed, but never fewer than four.
+        let changed = (1..look.len()).rev().find(|i| look[*i] != now[r.start + i]).map_or(0, |i| i.div_ceil(3));
+        let n = changed.max(kind.stored(look[0])).max(4);
         self.light().await?;
-        self.send(write_cmd(&want[o..o + 1 + n * 3], self.wire.transport))?;
+        self.send(write_cmd(&look[..1 + n * 3], self.wire.transport))?;
         let ok = self
             .wait(Duration::from_secs(5), |p| (p.len() >= 4 && p[0] == 2 && p[3] == 0xFD).then(|| p[1] == 1))
             .await?;

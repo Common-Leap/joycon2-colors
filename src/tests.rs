@@ -1,4 +1,4 @@
-use crate::{demo::*, joycon::*, radio::Radio, store::*, ui, worker::*};
+use crate::{demo::*, dump::Dump, joycon::*, radio::Radio, store::*, ui, worker::*};
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex, atomic::AtomicU32},
@@ -41,7 +41,7 @@ impl Rig {
         }
         static N: AtomicU32 = AtomicU32::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("joycon2-test-{}-{n}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ounce-test-{}-{n}", std::process::id()));
         let store = Arc::new(Store::new(dir.clone()));
         if backed_up {
             store.add(&img).unwrap();
@@ -125,36 +125,103 @@ async fn needs_a_matching_undamaged_backup() {
     assert_eq!(r.counts().0, 0);
 }
 
+fn many(n: usize) -> Colors {
+    (0..n as u8).map(|i| [i + 1, i + 101, i + 201]).collect()
+}
+
 #[tokio::test]
-async fn unused_colors_are_left_alone() {
+async fn unset_and_fixed_colors_are_left_alone() {
     use Kind::*;
-    for (kind, form) in [(Left, 0), (Right, 1), (Left, 0xFF), (Pro, 0), (Pro, 0xFF), (GameCube, 0), (GameCube, 2)] {
+    for (kind, form) in [(Left, 0xFF), (Pro, 0xFF), (GameCube, 0), (GameCube, 2)] {
         let r = Rig::with(kind, Some(form), false, How::Works, usize::MAX, Transport::Ble).await;
         let v = r.go(Cmd::Backup).await;
         assert_eq!((v.colors, v.backups.len()), (Some(vec![]), 1));
-        for c in [vec![], new()] {
-            assert!(r.go(Cmd::Write(c)).await.message.unwrap().contains("doesn't use"));
+        for c in [vec![], new(), many(kind.parts())] {
+            assert!(r.go(Cmd::Write(c)).await.message.unwrap().contains("can't be changed"));
         }
         assert_eq!(r.counts().0, 0);
     }
 }
 
+// The type byte, and what it becomes for stock, four and all colors.
 #[tokio::test]
-async fn every_color_format() {
-    use Kind::*;
-    for (kind, form, n) in [(Left, 2, 4), (Right, 4, 4), (Left, 5, 5), (Right, 9, 5), (Pro, 1, 4), (Pro, 2, 9)] {
-        let r = Rig::with(kind, Some(form), true, How::Works, usize::MAX, Transport::Ble).await;
+async fn left_modes() {
+    every_mode(Kind::Left, &[(0, [0, 2, 5]), (2, [0, 2, 5]), (5, [0, 2, 5])]).await;
+}
+
+#[tokio::test]
+async fn right_modes() {
+    every_mode(Kind::Right, &[(1, [1, 2, 5]), (4, [0, 4, 5]), (9, [0, 2, 9])]).await;
+}
+
+#[tokio::test]
+async fn pro_modes() {
+    every_mode(Kind::Pro, &[(0, [0, 1, 4]), (1, [0, 1, 4])]).await;
+}
+
+#[tokio::test]
+async fn special_pro_modes() {
+    every_mode(Kind::Pro, &[(2, [0, 1, 2]), (4, [0, 1, 4])]).await;
+}
+
+/// Switches from every type to every mode and back.
+async fn every_mode(kind: Kind, forms: &[(u8, [u8; 3])]) {
+    for &(form, after) in forms {
+        let all = kind.parts();
+        let r = Rig::with(kind, Some(form), false, How::Works, usize::MAX, Transport::Ble).await;
+        if kind.stored(form) == all {
+            r.pad.lock().unwrap().img[COLORS_AT..][..all * 3].fill(0x55);
+        }
         let before = r.counts().1;
-        let colors: Colors = (0..n as u8).map(|i| [i + 1, i + 101, i + 201]).collect();
-        assert!(r.go(Cmd::Write(colors[1..].to_vec())).await.message.is_some());
-        let v = r.go(Cmd::Write(colors.clone())).await;
-        assert_eq!((v.message, v.colors), (None, Some(colors.clone())));
-        let mut want = before.clone();
-        want[0x13019..][..n * 3].copy_from_slice(colors.as_flattened());
-        assert_eq!(r.counts(), (2, want));
-        r.go(Cmd::Write(v.backups[0].colors.clone())).await;
-        assert_eq!(r.counts(), (3, before));
+        r.store.add(&before).unwrap();
+        assert!(r.go(Cmd::Write(many(all - 2))).await.message.is_some());
+        for (n, form) in [0, 4, all].into_iter().zip(after) {
+            let v = r.go(Cmd::Write(many(n))).await;
+            assert_eq!((v.message, v.colors), (None, Some(many(n))), "{kind:?} {n}");
+            let img = r.counts().1;
+            assert_eq!(img[TYPE_AT], form);
+            assert_eq!(img[COLORS_AT..][..n * 3], *many(n).as_flattened());
+            assert!(same_except_look(&img[AREA..AREA_END], &before[AREA..AREA_END], kind));
+            // Straight back, then again for the next mode.
+            let v = r.go(Cmd::Write(v.backups[0].colors.clone())).await;
+            assert_eq!((v.message, r.counts().1), (None, before.clone()));
+        }
+        // From one mode to the next without going back in between.
+        for n in [all, 4, all, 0, all, 0, 4, 0] {
+            assert_eq!(r.go(Cmd::Write(many(n))).await.message, None, "{kind:?} {n}");
+            assert_eq!(kind.stored(r.counts().1[TYPE_AT]), n);
+        }
+        let first = identify(&before[AREA..]).unwrap().colors;
+        assert_eq!(r.go(Cmd::Write(first)).await.message, None);
+        assert_eq!(r.counts().1, before);
     }
+}
+
+#[tokio::test]
+async fn occupied_space_blocks_more_colors() {
+    let r = Rig::with(Kind::Pro, None, false, How::Works, usize::MAX, Transport::Ble).await;
+    r.pad.lock().unwrap().img[COLORS_AT + 20] = 7;
+    let before = r.counts().1;
+    r.store.add(&before).unwrap();
+    assert!(r.go(Cmd::Write(many(9))).await.message.unwrap().contains("isn't empty"));
+    assert_eq!(r.counts(), (0, before));
+}
+
+/// The factory bytes of a Zelda Pro Controller 2.
+#[tokio::test]
+async fn zelda_edition() {
+    let look = [
+        0x04, 0x23, 0x23, 0x23, 0xA0, 0xA0, 0xA0, 0xCD, 0xB9, 0x41, 0x3C, 0x64, 0x4B, 0xCD, 0xB9, 0x41, 0xCD, 0xB9,
+        0x41, 0x28, 0x28, 0x28, 0x28, 0x6E, 0x4B, 0xCD, 0xB9, 0x41,
+    ];
+    let mut img = image(Kind::Pro);
+    img[TYPE_AT..][..look.len()].copy_from_slice(&look);
+    let colors = identify(&img[AREA..]).unwrap().colors;
+    assert_eq!(colors.len(), 9);
+    // The same colors give an ordinary one the same bytes.
+    let r = Rig::with(Kind::Pro, None, true, How::Works, usize::MAX, Transport::Ble).await;
+    assert_eq!(r.go(Cmd::Write(colors)).await.message, None);
+    assert_eq!(r.counts(), (2, img));
 }
 
 #[tokio::test]
@@ -249,4 +316,60 @@ fn hex_colors() {
     for bad in ["", "#fff", "+12345", "#gggggg", "1234567", "ééé"] {
         assert_eq!(ui::parse_hex(bad), None, "{bad}");
     }
+}
+
+#[test]
+fn dump_files() {
+    let dir = std::env::temp_dir().join(format!("ounce-dump-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::new(dir.join("store"));
+    for kind in Kind::ALL {
+        let (from, to) = (dir.join("a.bin"), dir.join(format!("{}.bin", kind.name())));
+        let img = image(kind);
+        std::fs::write(&from, &img).unwrap();
+        let d = Dump::open(&from).unwrap();
+        assert_eq!((d.id.kind, d.new_name().as_str()), (kind, "a-edited.bin"));
+        for n in [0, 4, kind.parts()] {
+            let saved = d.save(&many(n), &to, &store);
+            if kind == Kind::GameCube {
+                assert!(saved.is_err() && !to.exists());
+                continue;
+            }
+            saved.unwrap();
+            let new = Dump::open(&to).unwrap();
+            assert_eq!(new.id.colors, many(n));
+            // Nothing outside the type and colors changes.
+            let look = AREA + kind.look_range().start..AREA + kind.look_range().end;
+            let mut b = std::fs::read(&to).unwrap();
+            b[look.clone()].copy_from_slice(&img[look]);
+            assert!(b == img);
+        }
+        if kind != Kind::GameCube {
+            d.save(&d.id.colors, &to, &store).unwrap();
+            assert!(std::fs::read(&to).unwrap() == img);
+        }
+        assert!(std::fs::read(&from).unwrap() == img);
+        // Backups stay as they are, and nothing is added next to them.
+        let backup = store.add(&img).unwrap();
+        let d = Dump::open(&backup).unwrap();
+        for to in [backup.clone(), backup.with_file_name("new.bin")] {
+            assert!(d.save(&many(4), &to, &store).is_err());
+        }
+        assert!(load(&backup).unwrap() == img);
+    }
+    for bad in [vec![], vec![0; SIZE], vec![0xFF; SIZE], image(Kind::Pro)[1..].to_vec()] {
+        std::fs::write(dir.join("bad.bin"), bad).unwrap();
+        assert!(Dump::open(&dir.join("bad.bin")).is_err());
+    }
+    assert!(Dump::open(&dir.join("none.bin")).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn old_backup_folder_is_kept() {
+    let base = std::env::temp_dir().join(format!("ounce-folder-{}", std::process::id()));
+    assert_eq!(data_folder(&base), base.join("ounce-controllers"));
+    std::fs::create_dir_all(base.join("joycon2-colors")).unwrap();
+    assert_eq!(data_folder(&base), base.join("joycon2-colors"));
+    std::fs::remove_dir_all(&base).unwrap();
 }

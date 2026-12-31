@@ -22,6 +22,8 @@ pub struct View {
     pub transport: Transport,
     pub serial: String,
     pub colors: Option<Colors>,
+    /// The colors can't be changed.
+    pub fixed: bool,
     pub backups: Vec<Backup>,
     pub progress: f32,
     pub left: Option<Duration>,
@@ -169,6 +171,7 @@ impl Task {
                 transport,
                 serial: id.serial.clone(),
                 colors: Some(id.colors.clone()),
+                fixed: id.fixed,
                 backups: list(),
                 ..View::default()
             }
@@ -231,24 +234,23 @@ impl Task {
     async fn write(&self, link: &mut Link, serial: &str, colors: &Colors) -> Res<()> {
         let mut now = link.area().await?;
         let current = identify(&now)?;
-        if current.colors.is_empty() || current.colors.len() != colors.len() {
-            return Err(Fail::Problem("The console doesn't use the colors stored on this controller."));
-        }
+        let r = current.kind.look_range();
         let saved = self.store.list(serial);
-        if saved.is_empty() {
+        let Some((_, first)) = saved.first() else {
             return Err(Fail::Problem("Back up this controller first."));
-        }
-        if current.serial != serial
-            || !saved.iter().any(|b| same_except_colors(&b.1[AREA..AREA_END], &now, colors.len()))
+        };
+        if current.serial != serial || !saved.iter().any(|b| same_except_look(&b.1[AREA..AREA_END], &now, current.kind))
         {
             return Err(Fail::Problem("This controller's memory doesn't match its backup. Nothing was written."));
         }
-        // The first write to a controller repeats the colors it already has.
+        let look = new_look(current.kind, &now[r.clone()], &first[AREA..AREA_END][r.clone()], colors)?;
+        // The first write to a controller repeats what it already has.
         let tried = self.store.folder(serial)?.join("write-tested");
         if !tried.exists() {
-            now = link.write_colors(&now, &current.colors).await?;
+            let same = now[r].to_vec();
+            now = link.write_look(&now, current.kind, &same).await?;
             let _ = std::fs::write(tried, "");
         }
-        link.write_colors(&now, colors).await.map(|_| ())
+        link.write_look(&now, current.kind, &look).await.map(|_| ())
     }
 }

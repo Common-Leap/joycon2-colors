@@ -30,7 +30,13 @@ pub fn default_root() -> PathBuf {
     } else {
         var("XDG_DATA_HOME").unwrap_or_else(|| home.join(".local/share"))
     };
-    base.join("joycon2-colors")
+    data_folder(&base)
+}
+
+/// Backups stay in the folder with the app's old name if there is one.
+pub fn data_folder(base: &Path) -> PathBuf {
+    let old = base.join("joycon2-colors");
+    if old.is_dir() { old } else { base.join("ounce-controllers") }
 }
 
 fn private_dir(p: &Path) -> std::io::Result<()> {
@@ -42,7 +48,7 @@ fn private_dir(p: &Path) -> std::io::Result<()> {
 }
 
 /// Writes a file beside `path`, then moves it into place.
-fn put(path: &Path, parts: &[&[u8]], read_only: bool) -> std::io::Result<()> {
+pub fn put(path: &Path, parts: &[&[u8]], read_only: bool) -> std::io::Result<()> {
     let tmp = path.with_added_extension("tmp");
     let mut o = fs::OpenOptions::new();
     o.write(true).create(true).truncate(true);
@@ -62,7 +68,7 @@ fn put(path: &Path, parts: &[&[u8]], read_only: bool) -> std::io::Result<()> {
     fs::rename(tmp, path)
 }
 
-fn sum_path(p: &Path) -> PathBuf {
+pub fn sum_path(p: &Path) -> PathBuf {
     p.with_added_extension("sha256")
 }
 
@@ -89,6 +95,12 @@ fn disk(e: std::io::Error) -> Fail {
 impl Store {
     pub fn new(root: PathBuf) -> Self {
         Self { root }
+    }
+
+    /// Whether a file is, or would be, in the backup folder.
+    pub fn holds(&self, file: &Path) -> bool {
+        let (Ok(root), Some(dir)) = (self.root.canonicalize(), file.parent()) else { return false };
+        dir.canonicalize().is_ok_and(|d| d.starts_with(root))
     }
 
     pub fn folder(&self, serial: &str) -> Res<PathBuf> {
